@@ -7,7 +7,7 @@ Requires Valk 0.9.1 or newer.
 ## Install
 
 ```
-vman install github.com/zikue/valk-nats
+vman install github.com/0xlorenz/valk-nats
 ```
 
 ## Features
