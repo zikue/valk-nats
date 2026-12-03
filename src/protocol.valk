@@ -1,8 +1,95 @@
 use valk.json
+use valk.crypto
 
 value CLIENT_LANG ("valk")
-value CLIENT_VERSION ("0.2.0")
+value CLIENT_VERSION ("0.2.1")
 value HEADER_VERSION ("NATS/1.0")
+
+/// Multi-value NATS/1.0 header container preserving duplicate keys.
+///
+/// Use `Headers` when sending or inspecting multiple values for the same header key
+/// (for example in JetStream or distributed tracing). Single-value `Map[String]` APIs
+/// remain supported alongside `Headers`.
++ class Headers {
+    /// Underlying map from header key to all values in wire order.
+    + entries: Map[Array[String]] (.{})
+
+    /// Creates an empty `Headers` container.
+    + static fn new() Headers {
+        return Headers {}
+    }
+
+    /// Creates a `Headers` container copied from a single-value `Map[String]`.
+    + static fn from_map(map: Map[String]) Headers {
+        let h = Headers {}
+        each map as val, key {
+            h.add(key, val)
+        }
+        return h
+    }
+
+    /// Appends `value` for `key`, preserving any existing values for `key`.
+    + fn add(key: String, value: String) {
+        let list = this.entries.get(key) !? null
+        if isset(list) {
+            list.append(value)
+        } else {
+            this.entries.set(key, .{ value })
+        }
+    }
+
+    /// Replaces any existing values for `key` with a single `value`.
+    + fn set(key: String, value: String) {
+        this.entries.set(key, .{ value })
+    }
+
+    /// Returns the first value for `key`, or null when absent.
+    + fn get(key: String) ?String {
+        let list = this.entries.get(key) ! return null
+        return list.get(0) !? null
+    }
+
+    /// Returns all values for `key`, or an empty array when absent.
+    + fn values(key: String) Array[String] {
+        return this.entries.get(key) !? Array[String]{}
+    }
+
+    /// Returns whether `key` has at least one value.
+    + fn has(key: String) bool {
+        let list = this.entries.get(key) ! return false
+        return list.length > 0
+    }
+
+    /// Removes all values for `key`.
+    + fn remove(key: String) {
+        this.entries.remove(key)
+    }
+
+    /// Removes all headers.
+    + fn clear() {
+        this.entries.clear()
+    }
+
+    /// Number of distinct header keys.
+    + get length: uint {
+        return this.entries.length
+    }
+
+    /// Returns true when no header keys are set.
+    + fn is_empty() bool {
+        return this.entries.length == 0
+    }
+
+    /// Converts to a single-value `Map[String]` containing the first value per key.
+    + fn to_map() Map[String] {
+        let out = Map[String]{}
+        each this.entries as list, key {
+            let first = list.get(0) ! continue
+            out.set(key, first)
+        }
+        return out
+    }
+}
 
 /// Server metadata received in the NATS `INFO` message.
 + class ServerInfo {
@@ -36,6 +123,16 @@ value HEADER_VERSION ("NATS/1.0")
     + client_id: uint (0)
     /// Whether JetStream is enabled on the server.
     + jetstream: bool (false)
+    /// True when the server has entered Lame Duck Mode and will soon shut down.
+    + ldm: bool (false)
+    /// Cluster name advertised by the server, if clustered.
+    + cluster: String ("")
+    /// Client IP address as observed by the server.
+    + client_ip: String ("")
+    /// JetStream domain advertised by the server, if configured.
+    + domain: String ("")
+    /// Whether the server requires client authentication.
+    + auth_required: bool (false)
 }
 
 class ConnectOptions {
@@ -51,11 +148,17 @@ class ConnectOptions {
     protocol: uint (1)
     echo: bool (true)
     headers: bool (true)
+    no_responders: bool (false)
+    jwt: String ("") `omitempty`
+    nkey: String ("") `omitempty`
+    sig: String ("") `omitempty`
 }
 
 class ParsedHeaders {
     headers: Map[String] (.{})
+    all_headers: Map[Array[String]] (.{})
     status: String ("")
+    status_description: String ("")
 }
 
 fn parse_server_info(json_text: String) ServerInfo !Error {
@@ -64,78 +167,209 @@ fn parse_server_info(json_text: String) ServerInfo !Error {
     }
 }
 
-fn encode_connect(config: Config, tls_active: bool) String {
+fn encode_connect(config: Config, tls_active: bool, nonce: String, user_override: String (""), pass_override: String (""), token_override: String ("")) String !Error {
+    let user = user_override.length > 0 ? user_override : config.user
+    let pass = pass_override.length > 0 ? pass_override : config.pass
+    let auth_token = token_override.length > 0 ? token_override : config.auth_token
+
+    let jwt = config.jwt
+    let seed = config.nkey_seed
+    if config.creds_file.length > 0 {
+        let file_jwt, file_seed = read_creds_file(config.creds_file) !>
+        if jwt.length == 0 : jwt = file_jwt
+        if seed.length == 0 : seed = file_seed
+    }
+
+    let nkey_pub = config.nkey
+    let sig = ""
+    let signer = config.sign_nonce
+    if nonce.length > 0 {
+        if isset(signer) {
+            let raw_sig = signer(nonce) !>
+            sig = crypto.base64url_encode(raw_sig)
+            if jwt.length == 0 && nkey_pub.length == 0 && seed.length > 0 {
+                nkey_pub = nkey_public_from_seed(seed) !>
+            }
+        } else if seed.length > 0 {
+            let raw_sig = nkey_sign(seed, nonce) !>
+            sig = crypto.base64url_encode(raw_sig)
+            if jwt.length == 0 && nkey_pub.length == 0 {
+                nkey_pub = nkey_public_from_seed(seed) !>
+            }
+        }
+    } else if jwt.length == 0 && nkey_pub.length == 0 && seed.length > 0 {
+        nkey_pub = nkey_public_from_seed(seed) !>
+    }
+
+    // When JWT is provided, the server derives the public NKey from the JWT itself
+    if jwt.length > 0 : nkey_pub = ""
+
     let opts = ConnectOptions {
         verbose: config.verbose
         pedantic: config.pedantic
         tls_required: tls_active
-        auth_token: config.auth_token
-        user: config.user
-        pass: config.pass
+        auth_token: auth_token
+        user: user
+        pass: pass
         name: config.name
         lang: CLIENT_LANG
         version: CLIENT_VERSION
         protocol: 1
         echo: config.echo
         headers: config.headers
+        no_responders: config.headers && config.no_responders
+        jwt: jwt
+        nkey: nkey_pub
+        sig: sig
     }
     return "CONNECT " + json.encode(opts) + "\r\n"
 }
 
-/// Encodes NATS/1.0 headers into their wire representation (`NATS/1.0\r\nKey: Value\r\n\r\n`).
-fn encode_headers(headers: Map[String]) String !Error {
-    let out = ByteBuffer.new()
+fn validate_header_key(key: String) !Error {
+    if key.length == 0 {
+        throw .protocol("Invalid NATS header key: key cannot be empty")
+    }
+    each key as ch {
+        if ch < 0x21 || ch == 0x7F || ch == ':' {
+            throw .protocol("Invalid NATS header key '%{key}'")
+        }
+    }
+}
+
+fn validate_header_value(key: String, val: String) !Error {
+    each val as ch {
+        if ch == '\r' || ch == '\n' || ch == 0 {
+            throw .protocol("Invalid NATS header value for '%{key}'")
+        }
+    }
+}
+
+/// Encodes single-value NATS/1.0 headers directly into `out` without intermediate allocations.
+fn encode_headers_into(headers: Map[String], out: ByteBuffer) !Error {
     out.write(HEADER_VERSION)
     out.write("\r\n")
     each headers as val, key {
-        if key.length == 0 || has_crlf(key) || key.contains(":") {
-            throw .protocol("Invalid NATS header key '%{key}'")
-        }
-        if has_crlf(val) {
-            throw .protocol("Invalid NATS header value for '%{key}'")
-        }
+        validate_header_key(key) !>
+        validate_header_value(key, val) !>
         out.write(key)
         out.write(": ")
         out.write(val)
         out.write("\r\n")
     }
     out.write("\r\n")
-    return out.into_string()
 }
 
-/// Parses a NATS/1.0 header block into a map of headers and an optional status code.
-fn parse_headers(raw: String) ParsedHeaders !Error {
-    let result = ParsedHeaders {}
-    if raw.length == 0 : return result
-
-    let lines = raw.split("\r\n")
-    let first = lines.get(0) ! throw .protocol("Empty NATS header block")
-    if !first.starts_with(HEADER_VERSION) {
-        throw .protocol("Unexpected NATS header version line: '%{first}'")
+/// Encodes multi-value NATS/1.0 headers directly into `out` without intermediate allocations.
+fn encode_multi_headers_into(entries: Map[Array[String]], out: ByteBuffer) !Error {
+    out.write(HEADER_VERSION)
+    out.write("\r\n")
+    each entries as values, key {
+        validate_header_key(key) !>
+        each values as val {
+            validate_header_value(key, val) !>
+            out.write(key)
+            out.write(": ")
+            out.write(val)
+            out.write("\r\n")
+        }
     }
-    if first.length > HEADER_VERSION.length {
-        let rest = first.range(HEADER_VERSION.length, first.length - HEADER_VERSION.length).trim(" ")
-        if rest.length > 0 {
-            let space = rest.index_of_byte(' ') !? rest.length
-            result.status = rest.range(0, space)
+    out.write("\r\n")
+}
+
+/// Parses a NATS/1.0 header block directly from a byte slice without splitting into a line array.
+fn parse_headers_bytes(raw: local &[u8]) ParsedHeaders !Error {
+    let result = ParsedHeaders {}
+    let len = raw.length
+    if len == 0 : return result
+
+    // First line: NATS/1.0 [status [description]]\r\n
+    let pos: uint = 0
+    let first_end = find_crlf(raw, pos)
+    let ver_len = HEADER_VERSION.length
+    if first_end < ver_len || !raw.equals_at(0, ver_len, HEADER_VERSION) {
+        let first_str = raw.view(0, first_end).to_string()
+        throw .protocol("Unexpected NATS header version line: '%{first_str}'")
+    }
+    if first_end > ver_len {
+        // Optional status code and description
+        let p = ver_len
+        while p < first_end && (raw[p] == ' ' || raw[p] == '\t') : p++
+        if p < first_end {
+            let status_start = p
+            while p < first_end && raw[p] != ' ' && raw[p] != '\t' : p++
+            result.status = raw.view(status_start, p - status_start).to_string()
+            while p < first_end && (raw[p] == ' ' || raw[p] == '\t') : p++
+            let desc_end = first_end
+            while desc_end > p && (raw[desc_end - 1] == ' ' || raw[desc_end - 1] == '\t') : desc_end--
+            if desc_end > p {
+                result.status_description = raw.view(p, desc_end - p).to_string()
+            }
         }
     }
 
-    let i: uint = 1
-    while i < lines.length {
-        let line = lines.get(i) ! break
-        i++
-        if line.length == 0 : continue
-        let colon = line.index_of_byte(':') ! continue
-        let key = line.range(0, colon).trim(" ")
-        let val = line.range(colon + 1, line.length - colon - 1).trim(" ")
-        if key.length > 0 : result.headers.set(key, val)
+    pos = advance_past_crlf(raw, first_end)
+    while pos < len {
+        let line_end = find_crlf(raw, pos)
+        if line_end == pos {
+            pos = advance_past_crlf(raw, line_end)
+            continue
+        }
+        // Locate ':' separator
+        let colon = pos
+        let found_colon = false
+        while colon < line_end {
+            if raw[colon] == ':' {
+                found_colon = true
+                break
+            }
+            colon++
+        }
+        if found_colon {
+            // Trim leading/trailing spaces and tabs from key
+            let ks = pos
+            let ke = colon
+            while ks < ke && (raw[ks] == ' ' || raw[ks] == '\t') : ks++
+            while ke > ks && (raw[ke - 1] == ' ' || raw[ke - 1] == '\t') : ke--
+            if ke > ks {
+                // Trim ONLY leading spaces and tabs from value (preserve trailing whitespace)
+                let vs = colon + 1
+                while vs < line_end && (raw[vs] == ' ' || raw[vs] == '\t') : vs++
+                let key = raw.view(ks, ke - ks).to_string()
+                let val = raw.view(vs, line_end - vs).to_string()
+                let existing = result.all_headers.get(key) !? null
+                if isset(existing) {
+                    existing.append(val)
+                } else {
+                    result.headers.set(key, val)
+                    result.all_headers.set(key, .{ val })
+                }
+            }
+        }
+        pos = advance_past_crlf(raw, line_end)
     }
     return result
 }
 
+fn find_crlf(raw: local &[u8], start: uint) uint {
+    let i = start
+    let len = raw.length
+    while i < len {
+        if raw[i] == '\r' && i + 1 < len && raw[i + 1] == '\n' : return i
+        if raw[i] == '\n' : return i
+        i++
+    }
+    return len
+}
+
+fn advance_past_crlf(raw: local &[u8], end: uint) uint {
+    let len = raw.length
+    if end >= len : return len
+    if raw[end] == '\r' && end + 1 < len && raw[end + 1] == '\n' : return end + 2
+    return end + 1
+}
+
 fn strip_err_quotes(text: String) String {
-    let trimmed = text.trim(" ")
+    let trimmed = trim_ascii_ws(text)
     if trimmed.length >= 2 && trimmed[0] == '\'' && trimmed[trimmed.length - 1] == '\'' {
         return trimmed.range(1, trimmed.length - 2)
     }
@@ -144,12 +378,9 @@ fn strip_err_quotes(text: String) String {
 
 fn is_auth_error(text: String) bool {
     let lower = text.lower()
-    return lower.contains("authorization") || lower.contains("authentication") || lower.contains("user")
-}
-
-fn has_crlf(text: String) bool {
-    each text as ch {
-        if ch == '\r' || ch == '\n' : return true
-    }
-    return false
+    return lower.contains("authorization")
+        || lower.contains("authentication")
+        || lower.starts_with("invalid user")
+        || lower.starts_with("account authentication")
+        || lower.contains("nkey required")
 }

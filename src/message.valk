@@ -1,4 +1,4 @@
-/// A message received from a NATS subscription or request reply.
+/// A message received from a NATS subscription or request reply, or constructed for `publish_msg`/`request_msg`.
 + class Message {
     /// Subject the message was published to.
     + subject: String
@@ -6,17 +6,34 @@
     + reply: String ("")
     /// Message payload bytes.
     + payload: String ("")
-    /// NATS/1.0 headers attached to the message (empty for plain `MSG` frames).
+    /// Single-value view of NATS/1.0 headers attached to the message (empty for plain `MSG` frames).
     + headers: Map[String] (.{})
+    /// Multi-value NATS/1.0 headers preserving duplicate keys in wire order.
+    + all_headers: Map[Array[String]] (.{})
     /// Subscription identifier that received this message.
     + sid: uint (0)
-    /// Optional status code from the NATS/1.0 header line (for example `"503"`), or `""`.
+    /// Optional status code from the NATS/1.0 header line (for example `"503"` or `"100"`), or `""`.
     + status: String ("")
+    /// Optional status description text from the NATS/1.0 header line (for example `"No Responders"` or `"Idle Heartbeat"`), or `""`.
+    + status_description: String ("")
     client: ?Client (null)
 
-    /// Returns the header value for `name`, or null when absent.
+    /// Returns the first header value for `name`, or null when absent.
     + fn header(name: String) ?String {
-        return this.headers.get(name) !? null
+        let single = this.headers.get(name) !? null
+        if isset(single) : return single
+        let multi = this.all_headers.get(name) !? null
+        if isset(multi) : return multi.get(0) !? null
+        return null
+    }
+
+    /// Returns all header values for `name` (in wire order), or an empty array when absent.
+    + fn header_values(name: String) Array[String] {
+        let multi = this.all_headers.get(name) !? null
+        if isset(multi) : return multi
+        let single = this.headers.get(name) !? null
+        if isset(single) : return .{ single }
+        return Array[String]{}
     }
 
     /// Publishes `payload` (and optional `headers`) back to `this.reply`.
@@ -24,10 +41,24 @@
     /// Throws `invalid_subject` when the message has no reply subject, or `closed` if the
     /// client is closed.
     + fn respond(payload: String, headers: ?Map[String] (null)) !Error {
+        this.respond_bytes(payload, headers) !>
+    }
+
+    /// Zero-copy variant of `respond` accepting a raw byte slice `payload`.
+    + fn respond_bytes(payload: local &[u8], headers: ?Map[String] (null)) !Error {
         if this.reply.length == 0 {
             throw .invalid_subject("Cannot respond to message on '%{this.subject}': no reply subject")
         }
         let client = this.client ?! throw .closed("Message is not associated with an active client")
-        client.publish(this.reply, payload, "", headers) !>
+        client.publish_bytes(this.reply, payload, "", headers) !>
+    }
+
+    /// Publishes `payload` and multi-value `headers` back to `this.reply`.
+    + fn respond_with_headers(payload: local &[u8], headers: Headers) !Error {
+        if this.reply.length == 0 {
+            throw .invalid_subject("Cannot respond to message on '%{this.subject}': no reply subject")
+        }
+        let client = this.client ?! throw .closed("Message is not associated with an active client")
+        client.publish_with_headers(this.reply, payload, headers) !>
     }
 }

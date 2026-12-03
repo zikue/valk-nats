@@ -1,18 +1,30 @@
 use valk.net
 use valk.sync
+use valk.time
+use valk.random
 
 value RECV_CHUNK (65536)
+value SHRINK_RECV_THRESHOLD (262144)
+value SHRINK_WRITE_THRESHOLD (262144)
 
 class InboxWaiter {
     ready: sync.Channel[bool]
-    msg: ?Message (null)
+    msgs: Deque[Message] (.{})
+    max_replies: uint (1)
+    received: uint (0)
+}
+
+class PongEntry {
+    ch: ?sync.Channel[bool] (null)
 }
 
 /// A NATS client connection with background message dispatching.
 ///
-/// Supports pub/sub, queue groups, NATS/1.0 headers (`HPUB`/`HMSG`), request/reply over an
-/// internal wildcard inbox, `PING`/`PONG` synchronization via `flush`, graceful `drain`,
-/// and TLS upgrades.
+/// Supports pub/sub, queue groups, NATS/1.0 single- and multi-value headers (`HPUB`/`HMSG`),
+/// request/reply and scatter-gather over an internal wildcard inbox, zero-copy `&[u8]` publish
+/// and pipelined `Batch` writes, client-side periodic `PING`/`PONG` keepalive, automatic
+/// reconnection & cluster failover, NKey/JWT/`.creds` authentication, slow-consumer protection,
+/// graceful `drain`, and TLS upgrades.
 + class Client {
     /// Settings this client was opened with.
     + config: Config
@@ -20,126 +32,285 @@ class InboxWaiter {
     ~ info: ServerInfo
     /// Whether this connection is running over TLS.
     ~ tls_active: bool (false)
-    /// Whether the client has been closed or disconnected.
+    /// Whether the client has been permanently closed.
     ~ closed: bool (false)
     /// Whether `drain` is currently in progress.
     ~ draining: bool (false)
-    /// Most recent `-ERR` message received from the server, or `""`.
+    /// Whether the client is currently attempting to reconnect.
+    ~ reconnecting: bool (false)
+    /// Most recent `-ERR` or disconnect error message, or `""`.
     ~ last_error: String ("")
+    /// URL of the currently connected NATS server.
+    ~ connected_url: String ("")
 
     - con: net.TcpConnection
-    - cancel: sync.CancelToken
+    - close_cancel: sync.CancelToken
+    - conn_cancel: sync.CancelToken
     - write_sem: sync.Semaphore
-    - data_in: ByteBuffer (.new())
+    - data_in: ByteBuffer (.new(RECV_CHUNK))
     - read_offset: uint (0)
+    - write_buf: ByteBuffer (.new(1024))
+    - hdr_buf: ByteBuffer (.new(256))
     - next_sid: uint (1)
     - subs: HashMap[uint, Subscription] (.{})
-    - pongs: Deque[sync.Channel[bool]] (.{})
+    - pongs: Deque[PongEntry] (.{})
     - pending_err: String ("")
+    - stale_reason: String ("")
+    - pings_out: uint (0)
     - inbox_sid: uint (0)
     - inbox_prefix: String ("")
+    - inbox_ready: bool (false)
     - inbox_seq: uint (0)
     - inbox_waiters: Map[InboxWaiter] (.{})
+    - drain_done: ?sync.Channel[bool] (null)
+    - server_endpoints: Array[ServerEndpoint] (.{})
+    - server_idx: uint (0)
+    - last_err_val: ?Error (null)
+    - closed_cb_fired: bool (false)
+    - stat_in_msgs: uint (0)
+    - stat_out_msgs: uint (0)
+    - stat_in_bytes: uint (0)
+    - stat_out_bytes: uint (0)
+    - stat_dropped: uint (0)
+    - stat_reconnects: uint (0)
 
     // A client owns a socket; cloning returns the same client handle.
     fn clone() SELF {
         return this
     }
 
-    /// Connects to a NATS server described by `url` (such as `nats://127.0.0.1:4222` or
-    /// `tls://user:pass@host:4222`).
+    /// Connects to a NATS server (or comma-separated cluster URLs) described by `url`
+    /// (such as `nats://127.0.0.1:4222` or `tls://user:pass@host:4222`).
     + static fn connect(url: String ("nats://127.0.0.1:4222"), timeout_ms: uint (5000)) Client !Error {
         let cfg = config_from_url(url, timeout_ms) !>
         return SELF.connect_with(cfg) !>
     }
 
     /// Connects to a NATS server using `config`, performs the `INFO` / TLS / `CONNECT`
-    /// handshake, and starts the background reader coroutine.
+    /// handshake, and starts the background reader (and optional keepalive) coroutines.
     + static fn connect_with(config: Config) Client !Error {
-        let sock = net.tcp_client(config.host, config.port.to(u16), config.timeout_ms) ! {
-            throw .connect("Failed to connect to %{config.host}:%{config.port}")
+        if !is_valid_subject(config.inbox_prefix) {
+            throw .invalid_subject("Invalid inbox_prefix '%{config.inbox_prefix}'")
         }
-        sock.set_timeouts(config.timeout_ms, config.timeout_ms)
 
-        let cancel = sync.CancelToken.new() ! {
-            sock.close() _
+        let default_tls = isset(config.tls)
+        let endpoints = Array[ServerEndpoint]{}
+        if config.servers.length > 0 {
+            each config.servers as raw_url {
+                endpoints.append(parse_server_endpoint(raw_url, default_tls) !>)
+            }
+        } else {
+            if config.host.length == 0 {
+                throw .connect("NATS server host cannot be empty")
+            }
+            if config.port == 0 || config.port > 65535 {
+                throw .connect("Invalid NATS server port %{config.port} (must be 1..65535)")
+            }
+            let scheme = default_tls ? "tls://" : "nats://"
+            endpoints.append(ServerEndpoint {
+                url: scheme + config.host + ":" + config.port
+                host: config.host
+                port: config.port.to(u16)
+                user: config.user
+                pass: config.pass
+                auth_token: config.auth_token
+                use_tls: default_tls
+            })
+        }
+
+        if config.randomize_servers && endpoints.length > 1 {
+            shuffle_endpoints(endpoints)
+        }
+
+        let close_cancel = sync.CancelToken.new() ! {
             throw .connect("Failed to initialize cancel token")
         }
         let write_sem = sync.Semaphore.new(1) ! {
-            sock.close() _
             throw .connect("Failed to initialize write lock")
         }
 
-        let client = Client {
-            config: config
-            info: ServerInfo {}
-            con: sock
-            cancel: cancel
-            write_sem: write_sem
+        let last_err: ?Error = null
+        let ep_idx: uint = 0
+        while ep_idx < endpoints.length {
+            let ep = endpoints.get(ep_idx) ! break
+            let sock = net.tcp_client(ep.host, ep.port, config.timeout_ms) ! {
+                last_err = Error.connect("Failed to connect to %{ep.host}:%{ep.port}")
+                ep_idx++
+                continue
+            }
+            sock.set_timeouts(config.timeout_ms, config.timeout_ms)
+            let conn_cancel = close_cancel.child() ! {
+                sock.close() _
+                throw .connect("Failed to initialize connection cancel token")
+            }
+
+            let pool = Array[ServerEndpoint]{}
+            each endpoints as e : add_unique_endpoint(pool, e)
+
+            let client = Client {
+                config: config
+                info: ServerInfo {}
+                connected_url: ep.url
+                con: sock
+                close_cancel: close_cancel
+                conn_cancel: conn_cancel
+                write_sem: write_sem
+                server_endpoints: pool
+                server_idx: ep_idx
+            }
+
+            client.handshake(ep) ! {
+                sock.close() _
+                last_err = E
+                ep_idx++
+                continue
+            }
+
+            client.merge_connect_urls(client.info.connect_urls)
+
+            // Background reader waits indefinitely for incoming frames; writes keep the configured timeout.
+            sock.set_timeouts(0, config.timeout_ms)
+            sock.set_cancel(conn_cancel)
+            co client.read_loop()
+            if config.ping_interval_ms > 0 {
+                co client.ping_loop(conn_cancel)
+            }
+            return client
         }
 
-        client.handshake() ! {
-            client.closed = true
-            sock.close() _
-            throw E
-        }
+        let err = last_err ?? Error.connect("Failed to connect to any NATS server")
+        throw err
+    }
 
-        // Background reader waits indefinitely for incoming frames; writes keep the configured timeout.
-        sock.set_timeouts(0, config.timeout_ms)
-        sock.set_cancel(cancel)
-        co client.read_loop()
-        return client
+    /// Returns a snapshot of runtime traffic and lifecycle counters for this client.
+    + fn stats() Stats {
+        return Stats {
+            in_msgs: this.stat_in_msgs
+            out_msgs: this.stat_out_msgs
+            in_bytes: this.stat_in_bytes
+            out_bytes: this.stat_out_bytes
+            dropped: this.stat_dropped
+            reconnects: this.stat_reconnects
+        }
     }
 
     /// Publishes `payload` to `subject`, with optional `reply` subject and NATS/1.0 `headers`.
     + fn publish(subject: String, payload: String, reply: String (""), headers: ?Map[String] (null)) !Error {
+        this.publish_bytes(subject, payload, reply, headers) !>
+    }
+
+    /// Zero-copy variant of `publish` accepting a raw byte slice `payload` and reusing internal write buffers.
+    + fn publish_bytes(subject: String, payload: local &[u8], reply: String (""), headers: ?Map[String] (null)) !Error {
         if this.closed : throw .closed("The NATS client is closed")
-        if !is_valid_subject(subject) {
-            throw .invalid_subject("Invalid publish subject '%{subject}'")
-        }
-        if reply.length > 0 && !is_valid_subject(reply) {
-            throw .invalid_subject("Invalid reply subject '%{reply}'")
+        validate_pub_subjects(subject, reply) !>
+
+        let has_headers = isset(headers) && headers.length > 0
+        if has_headers && (!this.info.headers || !this.config.headers) {
+            throw .protocol("Server does not support NATS headers")
         }
 
-        let buf = ByteBuffer.new()
+        this.acquire_write() !>
+        defer {
+            this.shrink_write_buffers()
+            this.write_sem.release()
+        }
+        this.check_writable() !>
+
+        let sent_bytes = payload.length
+        this.write_buf.clear()
         if isset(headers) && headers.length > 0 {
-            let hdr_raw = encode_headers(headers) !>
-            let total_bytes = hdr_raw.length + payload.length
+            this.hdr_buf.clear()
+            encode_headers_into(headers, this.hdr_buf) !>
+            if this.hdr_buf.length > uint.$max - payload.length {
+                throw .protocol("Encoded NATS message size overflows")
+            }
+            let total_bytes = this.hdr_buf.length + payload.length
             if this.info.max_payload > 0 && total_bytes > this.info.max_payload {
                 throw .protocol("Message size %{total_bytes} exceeds server max_payload %{this.info.max_payload}")
             }
-            buf.write("HPUB ")
-            buf.write(subject)
-            buf.write_byte(' ')
-            if reply.length > 0 {
-                buf.write(reply)
-                buf.write_byte(' ')
-            }
-            buf.write_uint_ascii(hdr_raw.length)
-            buf.write_byte(' ')
-            buf.write_uint_ascii(total_bytes)
-            buf.write("\r\n")
-            buf.write(hdr_raw)
-            buf.write(payload)
-            buf.write("\r\n")
+            write_hpub_frame_into(this.write_buf, subject, reply, this.hdr_buf, payload)
+            sent_bytes = total_bytes
         } else {
             if this.info.max_payload > 0 && payload.length > this.info.max_payload {
                 throw .protocol("Payload size %{payload.length} exceeds server max_payload %{this.info.max_payload}")
             }
-            buf.write("PUB ")
-            buf.write(subject)
-            buf.write_byte(' ')
-            if reply.length > 0 {
-                buf.write(reply)
-                buf.write_byte(' ')
-            }
-            buf.write_uint_ascii(payload.length)
-            buf.write("\r\n")
-            buf.write(payload)
-            buf.write("\r\n")
+            write_pub_frame_into(this.write_buf, subject, reply, payload)
         }
 
-        this.write_raw(buf) !>
+        this.write_socket_locked(this.write_buf) !>
+        this.stat_out_msgs++
+        this.stat_out_bytes += sent_bytes
+    }
+
+    /// Publishes `payload` to `subject` with multi-value NATS/1.0 `headers` and optional `reply`.
+    + fn publish_with_headers(subject: String, payload: local &[u8], headers: Headers, reply: String ("")) !Error {
+        if this.closed : throw .closed("The NATS client is closed")
+        validate_pub_subjects(subject, reply) !>
+        if headers.is_empty() {
+            this.publish_bytes(subject, payload, reply) !>
+            return
+        }
+        if !this.info.headers || !this.config.headers {
+            throw .protocol("Server does not support NATS headers")
+        }
+
+        this.acquire_write() !>
+        defer {
+            this.shrink_write_buffers()
+            this.write_sem.release()
+        }
+        this.check_writable() !>
+
+        this.hdr_buf.clear()
+        encode_multi_headers_into(headers.entries, this.hdr_buf) !>
+        if this.hdr_buf.length > uint.$max - payload.length {
+            throw .protocol("Encoded NATS message size overflows")
+        }
+        let total_bytes = this.hdr_buf.length + payload.length
+        if this.info.max_payload > 0 && total_bytes > this.info.max_payload {
+            throw .protocol("Message size %{total_bytes} exceeds server max_payload %{this.info.max_payload}")
+        }
+        this.write_buf.clear()
+        write_hpub_frame_into(this.write_buf, subject, reply, this.hdr_buf, payload)
+        this.write_socket_locked(this.write_buf) !>
+        this.stat_out_msgs++
+        this.stat_out_bytes += total_bytes
+    }
+
+    /// Publishes a `Message` (preserving subject, reply, payload, and single- or multi-value headers).
+    + fn publish_msg(msg: Message) !Error {
+        if msg.all_headers.length > 0 {
+            let h = Headers { entries: msg.all_headers }
+            this.publish_with_headers(msg.subject, msg.payload, h, msg.reply) !>
+            return
+        }
+        if msg.headers.length > 0 {
+            this.publish_bytes(msg.subject, msg.payload, msg.reply, msg.headers) !>
+            return
+        }
+        this.publish_bytes(msg.subject, msg.payload, msg.reply) !>
+    }
+
+    /// Sends all frames queued in `batch` in a single lock acquisition and socket write.
+    ///
+    /// Does not clear `batch`; call `batch.clear()` afterward to reuse its buffer.
+    + fn send_batch(batch: Batch) !Error {
+        if this.closed : throw .closed("The NATS client is closed")
+        if batch.is_empty() : return
+        if batch.uses_headers && (!this.info.headers || !this.config.headers) {
+            throw .protocol("Server does not support NATS headers")
+        }
+        if this.info.max_payload > 0 && batch.max_frame_size > this.info.max_payload {
+            throw .protocol("Batch contains frame of size %{batch.max_frame_size} exceeding server max_payload %{this.info.max_payload}")
+        }
+
+        this.acquire_write() !>
+        defer this.write_sem.release()
+        this.check_writable() !>
+
+        this.write_socket_locked(batch.buf) !>
+        this.stat_out_msgs += batch.frame_count
+        this.stat_out_bytes += batch.total_payload_bytes
     }
 
     /// Subscribes to `subject` (supporting `*` and `>` wildcards), optionally in `queue` group.
@@ -162,21 +333,38 @@ class InboxWaiter {
             sid: sid
             client: this
             ready: ready
+            max_pending_msgs: this.config.sub_pending_msgs_limit
+            max_pending_bytes: this.config.sub_pending_bytes_limit
         }
         this.subs.set(sid, sub)
 
-        let buf = ByteBuffer.new()
-        buf.write("SUB ")
-        buf.write(subject)
-        buf.write_byte(' ')
-        if queue.length > 0 {
-            buf.write(queue)
-            buf.write_byte(' ')
+        this.acquire_write() ! {
+            this.subs.remove(sid)
+            sub.close_immediate()
+            throw E
         }
-        buf.write_uint_ascii(sid)
-        buf.write("\r\n")
+        defer {
+            this.shrink_write_buffers()
+            this.write_sem.release()
+        }
+        this.check_writable() ! {
+            this.subs.remove(sid)
+            sub.close_immediate()
+            throw E
+        }
 
-        this.write_raw(buf) ! {
+        this.write_buf.clear()
+        this.write_buf.write("SUB ")
+        this.write_buf.write(subject)
+        this.write_buf.write_byte(' ')
+        if queue.length > 0 {
+            this.write_buf.write(queue)
+            this.write_buf.write_byte(' ')
+        }
+        this.write_buf.write_uint_ascii(sid)
+        this.write_buf.write("\r\n")
+
+        this.write_socket_locked(this.write_buf) ! {
             this.subs.remove(sid)
             sub.close_immediate()
             throw E
@@ -186,9 +374,18 @@ class InboxWaiter {
 
     /// Sends a request to `subject` and waits up to `timeout_ms` for a single reply message.
     ///
-    /// Uses an internal wildcard `_INBOX.<random>.*` subscription multiplexed across requests.
-    + fn request(subject: String, payload: String, timeout_ms: uint (5000), headers: ?Map[String] (null)) Message !Error {
+    /// Uses an internal wildcard `<inbox_prefix>.<random>.*` subscription multiplexed across
+    /// requests. Optionally accepts a `cancel` token to abort the wait.
+    + fn request(subject: String, payload: String, timeout_ms: uint (5000), headers: ?Map[String] (null), cancel: ?sync.CancelToken (null)) Message !Error {
+        return this.request_bytes(subject, payload, timeout_ms, headers, cancel) !>
+    }
+
+    /// Zero-copy variant of `request` accepting a raw byte slice `payload`.
+    + fn request_bytes(subject: String, payload: local &[u8], timeout_ms: uint (5000), headers: ?Map[String] (null), cancel: ?sync.CancelToken (null)) Message !Error {
         if this.closed || this.draining : throw .closed("The NATS client is closed")
+        if isset(cancel) && cancel.is_cancelled() {
+            throw .closed("Request to '%{subject}' was cancelled")
+        }
         if !is_valid_subject(subject) {
             throw .invalid_subject("Invalid request subject '%{subject}'")
         }
@@ -200,47 +397,208 @@ class InboxWaiter {
         let ready = sync.Channel[bool].new(1) ! {
             throw .connect("Failed to create request channel")
         }
-        let waiter = InboxWaiter { ready: ready }
+        let waiter = InboxWaiter { ready: ready, max_replies: 1 }
         this.inbox_waiters.set(reply, waiter)
 
-        this.publish(subject, payload, reply, headers) ! {
+        this.publish_bytes(subject, payload, reply, headers) ! {
             this.inbox_waiters.remove(reply)
             throw E
         }
 
-        waiter.ready.recv(timeout_ms) ! {
+        waiter.ready.recv(timeout_ms, cancel) ! {
             this.inbox_waiters.remove(reply)
             if E is .timeout {
                 throw .timeout("Request to '%{subject}' timed out after %{timeout_ms}ms")
+            }
+            if E is .cancelled {
+                throw .closed("Request to '%{subject}' was cancelled")
             }
             throw .closed("Connection closed while waiting for reply to '%{subject}'")
         }
         this.inbox_waiters.remove(reply)
 
-        let msg = waiter.msg ?! throw .closed("Connection closed while waiting for reply to '%{subject}'")
+        let msg = waiter.msgs.pop_front() ! throw .closed("Connection closed while waiting for reply to '%{subject}'")
         if msg.status == "503" {
             throw .server("No responders available for '%{subject}'")
         }
         return msg
     }
 
+    /// Sends `msg` as a request (ignoring `msg.reply` and assigning an internal inbox reply)
+    /// and waits up to `timeout_ms` for a single reply message.
+    + fn request_msg(msg: Message, timeout_ms: uint (5000), cancel: ?sync.CancelToken (null)) Message !Error {
+        if this.closed || this.draining : throw .closed("The NATS client is closed")
+        if isset(cancel) && cancel.is_cancelled() {
+            throw .closed("Request to '%{msg.subject}' was cancelled")
+        }
+        if !is_valid_subject(msg.subject) {
+            throw .invalid_subject("Invalid request subject '%{msg.subject}'")
+        }
+
+        this.ensure_inbox() !>
+
+        this.inbox_seq++
+        let reply = this.inbox_prefix + "." + this.inbox_seq
+        let ready = sync.Channel[bool].new(1) ! {
+            throw .connect("Failed to create request channel")
+        }
+        let waiter = InboxWaiter { ready: ready, max_replies: 1 }
+        this.inbox_waiters.set(reply, waiter)
+
+        if msg.all_headers.length > 0 {
+            let h = Headers { entries: msg.all_headers }
+            this.publish_with_headers(msg.subject, msg.payload, h, reply) ! {
+                this.inbox_waiters.remove(reply)
+                throw E
+            }
+        } else if msg.headers.length > 0 {
+            this.publish_bytes(msg.subject, msg.payload, reply, msg.headers) ! {
+                this.inbox_waiters.remove(reply)
+                throw E
+            }
+        } else {
+            this.publish_bytes(msg.subject, msg.payload, reply) ! {
+                this.inbox_waiters.remove(reply)
+                throw E
+            }
+        }
+
+        waiter.ready.recv(timeout_ms, cancel) ! {
+            this.inbox_waiters.remove(reply)
+            if E is .timeout {
+                throw .timeout("Request to '%{msg.subject}' timed out after %{timeout_ms}ms")
+            }
+            if E is .cancelled {
+                throw .closed("Request to '%{msg.subject}' was cancelled")
+            }
+            throw .closed("Connection closed while waiting for reply to '%{msg.subject}'")
+        }
+        this.inbox_waiters.remove(reply)
+
+        let reply_msg = waiter.msgs.pop_front() ! throw .closed("Connection closed while waiting for reply to '%{msg.subject}'")
+        if reply_msg.status == "503" {
+            throw .server("No responders available for '%{msg.subject}'")
+        }
+        return reply_msg
+    }
+
+    /// Scatter-gather request: publishes `payload` to `subject` and collects up to `max_replies`
+    /// replies until either `max_replies` arrive or `timeout_ms` expires.
+    ///
+    /// When `max_replies` is 0, collects all replies arriving before `timeout_ms` expires.
+    /// Returns the collected replies (possibly empty on timeout). Throws `server` if the server
+    /// reports 503 No Responders before any reply arrives, or `closed` if closed/cancelled.
+    + fn request_many(subject: String, payload: String, max_replies: uint, timeout_ms: uint (5000), headers: ?Map[String] (null), cancel: ?sync.CancelToken (null)) Array[Message] !Error {
+        return this.request_many_bytes(subject, payload, max_replies, timeout_ms, headers, cancel) !>
+    }
+
+    /// Zero-copy variant of `request_many` accepting a raw byte slice `payload`.
+    + fn request_many_bytes(subject: String, payload: local &[u8], max_replies: uint, timeout_ms: uint (5000), headers: ?Map[String] (null), cancel: ?sync.CancelToken (null)) Array[Message] !Error {
+        if this.closed || this.draining : throw .closed("The NATS client is closed")
+        if isset(cancel) && cancel.is_cancelled() {
+            throw .closed("Scatter-gather request to '%{subject}' was cancelled")
+        }
+        if !is_valid_subject(subject) {
+            throw .invalid_subject("Invalid request subject '%{subject}'")
+        }
+
+        this.ensure_inbox() !>
+
+        this.inbox_seq++
+        let reply = this.inbox_prefix + "." + this.inbox_seq
+        let ready = sync.Channel[bool].new() ! {
+            throw .connect("Failed to create request channel")
+        }
+        let waiter = InboxWaiter { ready: ready, max_replies: max_replies }
+        this.inbox_waiters.set(reply, waiter)
+        defer this.inbox_waiters.remove(reply)
+
+        this.publish_bytes(subject, payload, reply, headers) !>
+
+        let results = Array[Message]{}
+        let deadline = compute_deadline_ms(timeout_ms)
+        while max_replies == 0 || results.length < max_replies {
+            let remaining: uint = 0
+            if deadline > 0 {
+                let now = time.mono_ms()
+                if now >= deadline : break
+                remaining = deadline - now
+            }
+            waiter.ready.recv(remaining, cancel) ! {
+                if E is .timeout : break
+                if E is .cancelled {
+                    throw .closed("Scatter-gather request to '%{subject}' was cancelled")
+                }
+                // Channel closed: drain any buffered replies first
+                while max_replies == 0 || results.length < max_replies {
+                    let m = waiter.msgs.pop_front() ! break
+                    if m.status == "503" {
+                        if results.length == 0 : throw .server("No responders available for '%{subject}'")
+                        break
+                    }
+                    results.append(m)
+                }
+                if this.closed && results.length == 0 {
+                    throw .closed("Connection closed while waiting for replies to '%{subject}'")
+                }
+                return results
+            }
+            let msg = waiter.msgs.pop_front() ! continue
+            if msg.status == "503" {
+                if results.length == 0 {
+                    throw .server("No responders available for '%{subject}'")
+                }
+                break
+            }
+            results.append(msg)
+        }
+        return results
+    }
+
     /// Sends a `PING` to the server and waits for the matching `PONG` round-trip.
     ///
     /// Guarantees that all prior `PUB`, `HPUB`, `SUB`, and `UNSUB` commands have been processed
-    /// by the server. Throws `timeout` if no `PONG` arrives within `timeout_ms`.
-    + fn flush(timeout_ms: uint (5000)) !Error {
+    /// by the server. Throws `timeout` if no `PONG` arrives within `timeout_ms`, or `closed`
+    /// if the connection closes or `cancel` fires.
+    + fn flush(timeout_ms: uint (5000), cancel: ?sync.CancelToken (null)) !Error {
         if this.closed : throw .closed("The NATS client is closed")
+        if isset(cancel) && cancel.is_cancelled() {
+            throw .closed("Flush was cancelled")
+        }
         let ch = sync.Channel[bool].new(1) ! {
             throw .connect("Failed to create flush waiter")
         }
-        this.pongs.push_back(ch)
-        this.write_raw("PING\r\n") ! {
-            ch.close()
-            throw E
+        let entry = PongEntry { ch: ch }
+
+        // Enqueue waiter while holding write_sem so pongs stays in strict FIFO order with wire PINGs
+        this.acquire_write(cancel) !>
+        let write_ok = true
+        let write_err: ?Error = null
+        this.check_writable() ! {
+            write_ok = false
+            write_err = E
         }
-        let ok = ch.recv(timeout_ms) ! {
+        if write_ok {
+            this.pongs.push_back(entry)
+            this.write_socket_locked("PING\r\n") ! {
+                this.remove_pong_entry(entry)
+                ch.close()
+                write_ok = false
+                write_err = E
+            }
+        }
+        this.write_sem.release()
+        if !write_ok {
+            let err = write_err ?? Error.connect("Failed to write PING")
+            throw err
+        }
+
+        let ok = ch.recv(timeout_ms, cancel) ! {
             if E is .timeout {
                 throw .timeout("Flush timed out waiting for PONG after %{timeout_ms}ms")
+            }
+            if E is .cancelled {
+                throw .closed("Flush was cancelled")
             }
             this.throw_disconnect_error() !>
         }
@@ -255,30 +613,62 @@ class InboxWaiter {
 
     /// Gracefully drains all active subscriptions, flushes in-flight messages into their queues,
     /// and closes the connection.
+    ///
+    /// If another coroutine is already draining this client, waits for that drain to complete.
     + fn drain(timeout_ms: uint (5000)) !Error {
-        if this.closed || this.draining : return
+        if this.closed : return
+        if this.draining {
+            let done = this.drain_done
+            if isset(done) {
+                done.recv(timeout_ms) ! {
+                    if E is .timeout {
+                        throw .timeout("Timed out waiting for in-progress drain after %{timeout_ms}ms")
+                    }
+                }
+            }
+            return
+        }
+
         this.draining = true
+        let done_ch = sync.Channel[bool].new(1) !? null
+        this.drain_done = done_ch
+        defer {
+            this.draining = false
+            if isset(done_ch) : done_ch.close()
+            this.drain_done = null
+        }
 
         // Send UNSUB for every active user subscription and the request inbox mux
-        let buf = ByteBuffer.new()
         let active_subs = Array[Subscription]{}
+        this.acquire_write() ! {
+            this.close()
+            throw E
+        }
+        this.write_buf.clear()
         each this.subs as sub, sid {
             active_subs.append(sub)
-            buf.write("UNSUB ")
-            buf.write_uint_ascii(sid)
-            buf.write("\r\n")
+            this.write_buf.write("UNSUB ")
+            this.write_buf.write_uint_ascii(sid)
+            this.write_buf.write("\r\n")
         }
         if this.inbox_sid > 0 {
-            buf.write("UNSUB ")
-            buf.write_uint_ascii(this.inbox_sid)
-            buf.write("\r\n")
+            this.write_buf.write("UNSUB ")
+            this.write_buf.write_uint_ascii(this.inbox_sid)
+            this.write_buf.write("\r\n")
             this.inbox_sid = 0
+            this.inbox_ready = false
         }
-        if buf.length > 0 {
-            this.write_raw(buf) ! {
-                this.close()
-                throw E
+        let unsub_err: ?Error = null
+        if this.write_buf.length > 0 {
+            this.write_socket_locked(this.write_buf) ! {
+                unsub_err = E
             }
+        }
+        this.shrink_write_buffers()
+        this.write_sem.release()
+        if isset(unsub_err) {
+            this.close()
+            throw unsub_err
         }
 
         // Wait for the server to process all UNSUBs and deliver any in-flight messages
@@ -293,11 +683,12 @@ class InboxWaiter {
         each active_subs as sub : sub.finish()
         this.subs.clear()
 
-        // Close any waiting requests and close the underlying connection
-        this.close_waiters()
+        // Close any waiting requests and close the underlying connection permanently
+        this.close_all_waiters()
         this.closed = true
-        this.cancel.cancel()
+        this.close_cancel.cancel()
         this.con.close() _
+        this.fire_closed()
     }
 
     /// Immediately closes the connection and every active subscription.
@@ -305,13 +696,15 @@ class InboxWaiter {
         if this.closed : return
         this.closed = true
         this.draining = false
+        this.reconnecting = false
         each this.subs as sub {
             sub.close_immediate()
         }
         this.subs.clear()
-        this.close_waiters()
-        this.cancel.cancel()
+        this.close_all_waiters()
+        this.close_cancel.cancel()
         this.con.close() _
+        this.fire_closed()
     }
 
     //
@@ -322,15 +715,43 @@ class InboxWaiter {
         if sub.closed : return
         if this.closed : throw .closed("The NATS client is closed")
 
-        let buf = ByteBuffer.new()
-        buf.write("UNSUB ")
-        buf.write_uint_ascii(sub.sid)
+        let prev_max = sub.max_msgs
+        let already_reached = false
         if max_msgs > 0 {
-            buf.write_byte(' ')
-            buf.write_uint_ascii(max_msgs)
+            // Set max_msgs BEFORE writing so reader coroutine cannot over-deliver while write suspends
+            if sub.received >= max_msgs {
+                already_reached = true
+            } else {
+                sub.update_max_msgs(max_msgs)
+            }
         }
-        buf.write("\r\n")
-        this.write_raw(buf) !>
+
+        let wire_max = already_reached ? 0 : max_msgs
+        this.acquire_write() ! {
+            if max_msgs > 0 && !already_reached : sub.update_max_msgs(prev_max)
+            throw E
+        }
+        defer {
+            this.shrink_write_buffers()
+            this.write_sem.release()
+        }
+        this.check_writable() ! {
+            if max_msgs > 0 && !already_reached : sub.update_max_msgs(prev_max)
+            throw E
+        }
+
+        this.write_buf.clear()
+        this.write_buf.write("UNSUB ")
+        this.write_buf.write_uint_ascii(sub.sid)
+        if wire_max > 0 {
+            this.write_buf.write_byte(' ')
+            this.write_buf.write_uint_ascii(wire_max)
+        }
+        this.write_buf.write("\r\n")
+        this.write_socket_locked(this.write_buf) ! {
+            if max_msgs > 0 && !already_reached && !sub.closed : sub.update_max_msgs(prev_max)
+            throw E
+        }
 
         if max_msgs == 0 {
             this.subs.remove(sub.sid)
@@ -344,11 +765,22 @@ class InboxWaiter {
         if sub.closed : return
         if this.closed : throw .closed("The NATS client is closed")
 
-        let buf = ByteBuffer.new()
-        buf.write("UNSUB ")
-        buf.write_uint_ascii(sub.sid)
-        buf.write("\r\n")
-        this.write_raw(buf) !>
+        this.acquire_write() !>
+        this.check_writable() ! {
+            this.write_sem.release()
+            throw E
+        }
+        this.write_buf.clear()
+        this.write_buf.write("UNSUB ")
+        this.write_buf.write_uint_ascii(sub.sid)
+        this.write_buf.write("\r\n")
+        let write_err: ?Error = null
+        this.write_socket_locked(this.write_buf) ! {
+            write_err = E
+        }
+        this.shrink_write_buffers()
+        this.write_sem.release()
+        if isset(write_err) : throw write_err
 
         // Ensure all messages sent before UNSUB have arrived in sub's queue
         this.flush(timeout_ms) ! {
@@ -361,22 +793,40 @@ class InboxWaiter {
     }
 
     fn ensure_inbox() !Error {
-        if this.inbox_sid > 0 : return
-        let prefix = new_inbox()
+        if this.inbox_ready : return
+        this.acquire_write() !>
+        defer {
+            this.shrink_write_buffers()
+            this.write_sem.release()
+        }
+        if this.inbox_ready : return
+        if this.closed || this.draining : throw .closed("The NATS client is closed")
+        this.check_writable() !>
+
+        let prefix = new_inbox(this.config.inbox_prefix)
         let sid = this.next_sid++
         this.inbox_prefix = prefix
         this.inbox_sid = sid
 
-        let buf = ByteBuffer.new()
-        buf.write("SUB ")
-        buf.write(prefix)
-        buf.write(".* ")
-        buf.write_uint_ascii(sid)
-        buf.write("\r\n")
-        this.write_raw(buf) ! {
+        this.write_buf.clear()
+        this.write_buf.write("SUB ")
+        this.write_buf.write(prefix)
+        this.write_buf.write(".* ")
+        this.write_buf.write_uint_ascii(sid)
+        this.write_buf.write("\r\n")
+        this.write_socket_locked(this.write_buf) ! {
             this.inbox_sid = 0
             this.inbox_prefix = ""
             throw E
+        }
+        this.inbox_ready = true
+    }
+
+    fn record_drop(sub: Subscription) {
+        this.stat_dropped++
+        let cb = this.config.on_error
+        if isset(cb) {
+            cb(this, Error.server("Slow consumer: dropped message on subscription '%{sub.subject}'"))
         }
     }
 
@@ -384,63 +834,71 @@ class InboxWaiter {
     // Handshake and TLS upgrade
     //
 
-    fn handshake() !Error {
-        let line = this.read_line() !>
-        let upper = line.length >= 4 ? line.range(0, 4).upper() : ""
-        if upper != "INFO" {
-            if line.starts_with("-ERR") || line.starts_with("-err") {
-                let err_msg = strip_err_quotes(line.range(4, line.length - 4))
+    fn handshake(ep: ServerEndpoint) !Error {
+        let start, line_len = this.read_line_span() !>
+        let line_view = this.data_in.view(start, line_len)
+        let cmd_s, cmd_l = next_token_span(line_view, 0)
+        let cmd_view = line_view.view(cmd_s, cmd_l)
+        if !cmd_view.equals_ignore_ascii_case("INFO") {
+            if cmd_view.equals_ignore_ascii_case("-ERR") {
+                let err_raw = line_view.view(cmd_s + cmd_l, line_len - cmd_s - cmd_l).to_string()
+                let err_msg = strip_err_quotes(err_raw)
                 if is_auth_error(err_msg) : throw .auth(err_msg)
                 throw .server(err_msg)
             }
-            throw .protocol("Expected INFO from NATS server, got '%{line}'")
+            let got = line_view.to_string()
+            throw .protocol("Expected INFO from NATS server, got '%{got}'")
         }
-        let json_part = line.range(4, line.length - 4).trim(" ")
+        let json_part = trim_ascii_ws(line_view.view(cmd_s + cmd_l, line_len - cmd_s - cmd_l).to_string())
         this.info = parse_server_info(json_part) !>
 
-        // Upgrade to TLS before sending CONNECT when configured or required by the server
+        // Upgrade to TLS before sending CONNECT when configured, requested by URL scheme, or required by server
         let tls = this.config.tls
-        if !isset(tls) && this.info.tls_required {
+        if !isset(tls) && (ep.use_tls || this.info.tls_required) {
             tls = TlsOptions {}
         }
+        this.tls_active = false
         if isset(tls) {
-            this.upgrade_tls(tls) !>
+            this.upgrade_tls(tls, ep.host) !>
         }
 
         // Send CONNECT and PING together so authentication errors surface immediately
-        let connect_cmd = encode_connect(this.config, this.tls_active)
-        let out = ByteBuffer.new()
+        let connect_cmd = encode_connect(this.config, this.tls_active, this.info.nonce, ep.user, ep.pass, ep.auth_token) !>
+        let out = ByteBuffer.new(connect_cmd.length + 8)
         out.write(connect_cmd)
         out.write("PING\r\n")
-        this.write_raw(out) !>
+        this.write_socket_locked(out) !>
 
         // Wait for PONG (answering any server PING, accepting +OK / updated INFO, failing on -ERR)
         while true {
-            let reply = this.read_line() !>
-            if reply.length == 0 : continue
-            let cmd = first_token(reply).upper()
-            if cmd == "PONG" : return
-            if cmd == "+OK" : continue
-            if cmd == "PING" {
-                this.write_raw("PONG\r\n") !>
+            let rstart, rlen = this.read_line_span() !>
+            if rlen == 0 : continue
+            let rview = this.data_in.view(rstart, rlen)
+            let rcmd_s, rcmd_l = next_token_span(rview, 0)
+            let rcmd = rview.view(rcmd_s, rcmd_l)
+            if rcmd.equals_ignore_ascii_case("PONG") : return
+            if rcmd.equals_ignore_ascii_case("+OK") : continue
+            if rcmd.equals_ignore_ascii_case("PING") {
+                this.write_socket_locked("PONG\r\n") !>
                 continue
             }
-            if cmd == "INFO" {
-                let updated = reply.range(4, reply.length - 4).trim(" ")
+            if rcmd.equals_ignore_ascii_case("INFO") {
+                let updated = trim_ascii_ws(rview.view(rcmd_s + rcmd_l, rlen - rcmd_s - rcmd_l).to_string())
                 this.info = parse_server_info(updated) !>
                 continue
             }
-            if cmd == "-ERR" {
-                let err_msg = strip_err_quotes(reply.range(4, reply.length - 4))
+            if rcmd.equals_ignore_ascii_case("-ERR") {
+                let err_msg = strip_err_quotes(rview.view(rcmd_s + rcmd_l, rlen - rcmd_s - rcmd_l).to_string())
                 this.last_error = err_msg
                 if is_auth_error(err_msg) : throw .auth(err_msg)
                 throw .server(err_msg)
             }
-            throw .protocol("Unexpected reply during NATS handshake: '%{reply}'")
+            let reply_str = rview.to_string()
+            throw .protocol("Unexpected reply during NATS handshake: '%{reply_str}'")
         }
     }
 
-    fn upgrade_tls(tls: TlsOptions) !Error {
+    fn upgrade_tls(tls: TlsOptions, server_host: String) !Error {
         let ssl = net.Ssl.new()
         ssl.set_verify(tls.verify)
         let ca_file = tls.ca_file
@@ -454,7 +912,7 @@ class InboxWaiter {
                 throw .tls("Cannot load client certificate '%{cert}' with key '%{key}'")
             }
         }
-        let host = tls.host.length > 0 ? tls.host : this.config.host
+        let host = tls.host.length > 0 ? tls.host : server_host
         ssl.set_host(host) ! throw .tls("Cannot use '%{host}' as TLS server name")
         this.con.ssl_connect(ssl, this.config.timeout_ms) ! {
             throw .tls("TLS handshake failed: " + ssl.get_error_message())
@@ -463,59 +921,313 @@ class InboxWaiter {
     }
 
     //
-    // Background reader coroutine
+    // Periodic PING keepalive coroutine
+    //
+
+    fn ping_loop(cancel: sync.CancelToken) {
+        let interval = this.config.ping_interval_ms
+        if interval == 0 : return
+        while !this.closed {
+            let cancelled = cancel.wait(interval)
+            if cancelled || this.closed || this.reconnecting : return
+            if this.pings_out >= this.config.max_pings_out {
+                this.stale_reason = "Stale connection: exceeded max_pings_out (%{this.config.max_pings_out})"
+                cancel.cancel()
+                this.con.close() _
+                return
+            }
+            this.pings_out++
+            this.send_keepalive_ping() ! {
+                // Socket error will be handled by read_loop
+                return
+            }
+        }
+    }
+
+    fn send_keepalive_ping() !Error {
+        this.acquire_write() !>
+        defer this.write_sem.release()
+        this.check_writable() !>
+        let entry = PongEntry { ch: null }
+        this.pongs.push_back(entry)
+        this.write_socket_locked("PING\r\n") ! {
+            this.remove_pong_entry(entry)
+            throw E
+        }
+    }
+
+    //
+    // Background reader coroutine and reconnect loop
     //
 
     fn read_loop() {
         while !this.closed {
-            let line = this.read_line() ! {
-                this.handle_disconnect(E.message)
+            let start, line_len = this.read_line_span() ! {
+                if this.handle_connection_loss(E) : continue
                 return
             }
-            if line.length == 0 : continue
-            let cmd = first_token(line).upper()
+            if line_len == 0 {
+                this.maybe_shrink_recv_buf()
+                continue
+            }
 
-            if cmd == "MSG" {
-                let msg = this.parse_msg(line) ! {
-                    this.handle_disconnect(E.message)
+            let line_view = this.data_in.view(start, line_len)
+            let cmd_s, cmd_l = next_token_span(line_view, 0)
+            if cmd_l == 0 {
+                this.maybe_shrink_recv_buf()
+                continue
+            }
+            let cmd = line_view.view(cmd_s, cmd_l)
+
+            if cmd.equals_ignore_ascii_case("MSG") {
+                let msg = this.parse_msg_span(start, line_len, cmd_s + cmd_l) ! {
+                    if this.handle_connection_loss(E) : continue
                     return
                 }
                 this.dispatch_message(msg)
+                this.maybe_shrink_recv_buf()
                 continue
             }
-            if cmd == "HMSG" {
-                let msg = this.parse_hmsg(line) ! {
-                    this.handle_disconnect(E.message)
+            if cmd.equals_ignore_ascii_case("HMSG") {
+                let msg = this.parse_hmsg_span(start, line_len, cmd_s + cmd_l) ! {
+                    if this.handle_connection_loss(E) : continue
                     return
                 }
                 this.dispatch_message(msg)
+                this.maybe_shrink_recv_buf()
                 continue
             }
-            if cmd == "PING" {
-                this.write_raw("PONG\r\n") ! {
-                    this.handle_disconnect(E.message)
+            if cmd.equals_ignore_ascii_case("PING") {
+                this.write_pong() ! {
+                    if this.handle_connection_loss(E) : continue
                     return
                 }
+                this.maybe_shrink_recv_buf()
                 continue
             }
-            if cmd == "PONG" {
-                let waiter = this.pongs.pop_front() !? null
-                if isset(waiter) : waiter.send(true) _
+            if cmd.equals_ignore_ascii_case("PONG") {
+                this.pings_out = 0
+                let entry = this.pongs.pop_front() !? null
+                if isset(entry) {
+                    let ch = entry.ch
+                    if isset(ch) : ch.send(true) _
+                }
+                this.maybe_shrink_recv_buf()
                 continue
             }
-            if cmd == "+OK" : continue
-            if cmd == "INFO" {
-                let json_part = line.range(4, line.length - 4).trim(" ")
-                let updated = parse_server_info(json_part) !? null
-                if isset(updated) : this.info = updated
+            if cmd.equals_ignore_ascii_case("+OK") {
+                this.maybe_shrink_recv_buf()
                 continue
             }
-            if cmd == "-ERR" {
-                let err_msg = strip_err_quotes(line.range(4, line.length - 4))
+            if cmd.equals_ignore_ascii_case("INFO") {
+                let json_part = trim_ascii_ws(line_view.view(cmd_s + cmd_l, line_len - cmd_s - cmd_l).to_string())
+                let updated = parse_server_info(json_part) ! {
+                    if this.handle_connection_loss(E) : continue
+                    return
+                }
+                let was_ldm = this.info.ldm
+                this.info = updated
+                this.merge_connect_urls(updated.connect_urls)
+                if updated.ldm && !was_ldm {
+                    let cb = this.config.on_lame_duck
+                    if isset(cb) : cb(this)
+                }
+                this.maybe_shrink_recv_buf()
+                continue
+            }
+            if cmd.equals_ignore_ascii_case("-ERR") {
+                let err_msg = strip_err_quotes(line_view.view(cmd_s + cmd_l, line_len - cmd_s - cmd_l).to_string())
                 this.last_error = err_msg
                 this.pending_err = err_msg
+                let cb = this.config.on_error
+                if isset(cb) {
+                    let err: Error = is_auth_error(err_msg) ? Error.auth(err_msg) : Error.server(err_msg)
+                    cb(this, err)
+                }
+                this.maybe_shrink_recv_buf()
                 continue
             }
+
+            let bad = line_view.to_string()
+            let proto_err = Error.protocol("Unknown protocol command from NATS server: '%{bad}'")
+            if this.handle_connection_loss(proto_err) : continue
+            return
+        }
+    }
+
+    // Handles a dropped connection. Returns true if reconnected and read_loop should continue.
+    fn handle_connection_loss(err: Error) bool {
+        if this.closed : return false
+
+        let reason = this.stale_reason.length > 0 ? this.stale_reason : err.message
+        this.stale_reason = ""
+        if this.last_error.length == 0 || err is .protocol {
+            this.last_error = reason
+            this.last_err_val = err
+        }
+        if err is .protocol {
+            let err_cb = this.config.on_error
+            if isset(err_cb) : err_cb(this, err)
+        }
+
+        // Stop current connection's keepalive and socket
+        this.conn_cancel.cancel()
+        this.con.close() _
+        this.close_pong_waiters()
+
+        let disc_cb = this.config.on_disconnect
+        if isset(disc_cb) : disc_cb(this, reason)
+
+        if !this.config.reconnect || this.draining || this.closed {
+            this.finalize_disconnect(reason)
+            return false
+        }
+
+        return this.reconnect_loop(reason)
+    }
+
+    fn reconnect_loop(reason: String) bool {
+        this.reconnecting = true
+        let attempts: int = 0
+        let max_attempts = this.config.max_reconnects
+
+        while !this.closed && (max_attempts < 0 || attempts < max_attempts) {
+            attempts++
+            if this.server_endpoints.length == 0 : break
+            this.server_idx = (this.server_idx + 1) % this.server_endpoints.length
+            let ep = this.server_endpoints.get(this.server_idx) ! break
+
+            let sock = net.tcp_client(ep.host, ep.port, this.config.timeout_ms) ! {
+                if this.wait_reconnect_delay() : break
+                continue
+            }
+            sock.set_timeouts(this.config.timeout_ms, this.config.timeout_ms)
+
+            let new_cancel = this.close_cancel.child() ! {
+                sock.close() _
+                break
+            }
+
+            // Acquire write_sem for handshake + re-subscribe swap
+            this.write_sem.acquire(this.config.timeout_ms, this.close_cancel) ! {
+                sock.close() _
+                break
+            }
+
+            if this.closed {
+                this.write_sem.release()
+                sock.close() _
+                break
+            }
+
+            this.con = sock
+            this.conn_cancel = new_cancel
+            this.data_in.clear()
+            this.read_offset = 0
+            this.pings_out = 0
+            this.pending_err = ""
+
+            let ok = true
+            this.handshake(ep) ! {
+                ok = false
+            }
+            if !ok {
+                this.write_sem.release()
+                sock.close() _
+                if this.wait_reconnect_delay() : break
+                continue
+            }
+
+            // Re-subscribe active user subscriptions and inbox mux
+            this.resubscribe_all_locked() ! {
+                ok = false
+            }
+            if !ok {
+                this.write_sem.release()
+                sock.close() _
+                if this.wait_reconnect_delay() : break
+                continue
+            }
+
+            this.connected_url = ep.url
+            this.merge_connect_urls(this.info.connect_urls)
+            sock.set_timeouts(0, this.config.timeout_ms)
+            sock.set_cancel(new_cancel)
+            this.reconnecting = false
+            this.stat_reconnects++
+            this.write_sem.release()
+
+            if this.config.ping_interval_ms > 0 {
+                co this.ping_loop(new_cancel)
+            }
+            let rec_cb = this.config.on_reconnect
+            if isset(rec_cb) : rec_cb(this)
+            return true
+        }
+
+        this.reconnecting = false
+        this.finalize_disconnect(reason)
+        return false
+    }
+
+    fn wait_reconnect_delay() bool {
+        if this.closed : return true
+        if this.config.reconnect_wait_ms == 0 : return false
+        return this.close_cancel.wait(this.config.reconnect_wait_ms)
+    }
+
+    fn resubscribe_all_locked() !Error {
+        this.write_buf.clear()
+        let to_remove = Array[uint]{}
+        each this.subs as sub, sid {
+            if sub.closed {
+                to_remove.append(sid)
+                continue
+            }
+            if sub.max_msgs > 0 && sub.received >= sub.max_msgs {
+                sub.finish()
+                to_remove.append(sid)
+                continue
+            }
+            this.write_buf.write("SUB ")
+            this.write_buf.write(sub.subject)
+            this.write_buf.write_byte(' ')
+            if sub.queue.length > 0 {
+                this.write_buf.write(sub.queue)
+                this.write_buf.write_byte(' ')
+            }
+            this.write_buf.write_uint_ascii(sid)
+            this.write_buf.write("\r\n")
+            if sub.max_msgs > 0 {
+                let remaining = sub.max_msgs - sub.received
+                this.write_buf.write("UNSUB ")
+                this.write_buf.write_uint_ascii(sid)
+                this.write_buf.write_byte(' ')
+                this.write_buf.write_uint_ascii(remaining)
+                this.write_buf.write("\r\n")
+            }
+        }
+        each to_remove as sid : this.subs.remove(sid)
+
+        if this.inbox_sid > 0 && this.inbox_ready {
+            this.write_buf.write("SUB ")
+            this.write_buf.write(this.inbox_prefix)
+            this.write_buf.write(".* ")
+            this.write_buf.write_uint_ascii(this.inbox_sid)
+            this.write_buf.write("\r\n")
+        }
+
+        if this.write_buf.length > 0 {
+            this.write_socket_locked(this.write_buf) !>
+        }
+        this.shrink_write_buffers()
+    }
+
+    fn merge_connect_urls(urls: Array[String]) {
+        let default_tls = isset(this.config.tls)
+        each urls as raw {
+            let ep = parse_server_endpoint(raw, default_tls) ! continue
+            add_unique_endpoint(this.server_endpoints, ep)
         }
     }
 
@@ -523,9 +1235,15 @@ class InboxWaiter {
         if this.inbox_sid > 0 && msg.sid == this.inbox_sid {
             let waiter = this.inbox_waiters.get(msg.subject) !? null
             if isset(waiter) {
-                this.inbox_waiters.remove(msg.subject)
-                waiter.msg = msg
-                waiter.ready.send(true) _
+                waiter.msgs.push_back(msg)
+                waiter.received++
+                if waiter.max_replies > 0 && waiter.received >= waiter.max_replies {
+                    this.inbox_waiters.remove(msg.subject)
+                    waiter.ready.send(true) _
+                    waiter.ready.close()
+                } else {
+                    waiter.ready.send(true) _
+                }
             }
             return
         }
@@ -535,31 +1253,62 @@ class InboxWaiter {
         if auto_unsub : this.subs.remove(msg.sid)
     }
 
-    fn handle_disconnect(reason: String) {
+    fn finalize_disconnect(reason: String) {
         if this.closed : return
         this.closed = true
+        this.reconnecting = false
         if this.last_error.length == 0 && reason.length > 0 {
             this.last_error = reason
         }
         // Finish subscriptions without dropping already-received messages
         each this.subs as sub : sub.finish()
         this.subs.clear()
-        this.close_waiters()
+        this.close_all_waiters()
+        this.close_cancel.cancel()
         this.con.close() _
+        this.fire_closed()
     }
 
-    fn close_waiters() {
+    fn fire_closed() {
+        if this.closed_cb_fired : return
+        this.closed_cb_fired = true
+        let cb = this.config.on_closed
+        if isset(cb) : cb(this)
+    }
+
+    fn close_pong_waiters() {
         while true {
-            let ch = this.pongs.pop_front() ! break
-            ch.close()
+            let entry = this.pongs.pop_front() ! break
+            let ch = entry.ch
+            if isset(ch) : ch.close()
         }
+    }
+
+    fn close_all_waiters() {
+        this.close_pong_waiters()
         each this.inbox_waiters as waiter {
             waiter.ready.close()
         }
         this.inbox_waiters.clear()
     }
 
+    fn remove_pong_entry(target: PongEntry) {
+        let count = this.pongs.length
+        let i: uint = 0
+        while i < count {
+            let item = this.pongs.pop_front() ! break
+            if item != target : this.pongs.push_back(item)
+            i++
+        }
+    }
+
     fn throw_disconnect_error() !Error $throw {
+        let err = this.last_err_val
+        if isset(err) {
+            if err is .protocol || err is .auth || err is .server {
+                throw err
+            }
+        }
         if this.last_error.length > 0 {
             if is_auth_error(this.last_error) : throw .auth(this.last_error)
             throw .server(this.last_error)
@@ -568,30 +1317,43 @@ class InboxWaiter {
     }
 
     //
-    // Wire frame parsing and buffered socket I/O
+    // Zero-allocation wire frame parsing and buffered socket I/O
     //
 
-    fn parse_msg(line: String) Message !Error {
-        let parts = split_fields(line)
-        let subject = ""
-        let sid_str = ""
-        let reply = ""
-        let size_str = ""
-        if parts.length == 4 {
-            subject = parts.get(1) ! throw .protocol("Malformed MSG header")
-            sid_str = parts.get(2) ! throw .protocol("Malformed MSG header")
-            size_str = parts.get(3) ! throw .protocol("Malformed MSG header")
-        } else if parts.length == 5 {
-            subject = parts.get(1) ! throw .protocol("Malformed MSG header")
-            sid_str = parts.get(2) ! throw .protocol("Malformed MSG header")
-            reply = parts.get(3) ! throw .protocol("Malformed MSG header")
-            size_str = parts.get(4) ! throw .protocol("Malformed MSG header")
-        } else {
-            throw .protocol("Malformed MSG line: '%{line}'")
+    fn parse_msg_span(start: uint, line_len: uint, after_cmd: uint) Message !Error {
+        let line = this.data_in.view(start, line_len)
+        let s1, l1 = next_token_span(line, after_cmd)
+        if l1 == 0 : throw .protocol("Malformed MSG line")
+        let s2, l2 = next_token_span(line, s1 + l1)
+        if l2 == 0 : throw .protocol("Malformed MSG line")
+        let s3, l3 = next_token_span(line, s2 + l2)
+        if l3 == 0 : throw .protocol("Malformed MSG line")
+        let s4, l4 = next_token_span(line, s3 + l3)
+        if l4 > 0 {
+            let _, l5 = next_token_span(line, s4 + l4)
+            if l5 > 0 : throw .protocol("Malformed MSG line: too many fields")
         }
-        let sid = sid_str.to_uint() ! throw .protocol("Invalid MSG sid '%{sid_str}'")
-        let size = size_str.to_uint() ! throw .protocol("Invalid MSG size '%{size_str}'")
-        let payload = this.read_payload(size) !>
+
+        let sid_view = line.view(s2, l2)
+        let sid = sid_view.to_uint() ! {
+            let bad = sid_view.to_string()
+            throw .protocol("Invalid MSG sid '%{bad}'")
+        }
+        let size_view = l4 > 0 ? line.view(s4, l4) : line.view(s3, l3)
+        let size = size_view.to_uint() ! {
+            let bad = size_view.to_string()
+            throw .protocol("Invalid MSG size '%{bad}'")
+        }
+
+        // Materialize subject & reply before ensure_payload may compact data_in
+        let subject = line.view(s1, l1).to_string()
+        let reply = l4 > 0 ? line.view(s3, l3).to_string() : ""
+
+        this.ensure_payload(size) !>
+        let payload = size > 0 ? this.data_in.range(this.read_offset, size) : ""
+        this.read_offset += size + 2
+        this.stat_in_msgs++
+        this.stat_in_bytes += size
         return Message {
             subject: subject
             reply: reply
@@ -601,56 +1363,87 @@ class InboxWaiter {
         }
     }
 
-    fn parse_hmsg(line: String) Message !Error {
-        let parts = split_fields(line)
-        let subject = ""
-        let sid_str = ""
-        let reply = ""
-        let hdr_str = ""
-        let total_str = ""
-        if parts.length == 5 {
-            subject = parts.get(1) ! throw .protocol("Malformed HMSG header")
-            sid_str = parts.get(2) ! throw .protocol("Malformed HMSG header")
-            hdr_str = parts.get(3) ! throw .protocol("Malformed HMSG header")
-            total_str = parts.get(4) ! throw .protocol("Malformed HMSG header")
-        } else if parts.length == 6 {
-            subject = parts.get(1) ! throw .protocol("Malformed HMSG header")
-            sid_str = parts.get(2) ! throw .protocol("Malformed HMSG header")
-            reply = parts.get(3) ! throw .protocol("Malformed HMSG header")
-            hdr_str = parts.get(4) ! throw .protocol("Malformed HMSG header")
-            total_str = parts.get(5) ! throw .protocol("Malformed HMSG header")
-        } else {
-            throw .protocol("Malformed HMSG line: '%{line}'")
+    fn parse_hmsg_span(start: uint, line_len: uint, after_cmd: uint) Message !Error {
+        let line = this.data_in.view(start, line_len)
+        let s1, l1 = next_token_span(line, after_cmd)
+        if l1 == 0 : throw .protocol("Malformed HMSG line")
+        let s2, l2 = next_token_span(line, s1 + l1)
+        if l2 == 0 : throw .protocol("Malformed HMSG line")
+        let s3, l3 = next_token_span(line, s2 + l2)
+        if l3 == 0 : throw .protocol("Malformed HMSG line")
+        let s4, l4 = next_token_span(line, s3 + l3)
+        if l4 == 0 : throw .protocol("Malformed HMSG line")
+        let s5, l5 = next_token_span(line, s4 + l4)
+        if l5 > 0 {
+            let _, l6 = next_token_span(line, s5 + l5)
+            if l6 > 0 : throw .protocol("Malformed HMSG line: too many fields")
         }
-        let sid = sid_str.to_uint() ! throw .protocol("Invalid HMSG sid '%{sid_str}'")
-        let hdr_size = hdr_str.to_uint() ! throw .protocol("Invalid HMSG header size '%{hdr_str}'")
-        let total_size = total_str.to_uint() ! throw .protocol("Invalid HMSG total size '%{total_str}'")
+
+        let sid_view = line.view(s2, l2)
+        let sid = sid_view.to_uint() ! {
+            let bad = sid_view.to_string()
+            throw .protocol("Invalid HMSG sid '%{bad}'")
+        }
+        let hdr_view = l5 > 0 ? line.view(s4, l4) : line.view(s3, l3)
+        let total_view = l5 > 0 ? line.view(s5, l5) : line.view(s4, l4)
+        let hdr_size = hdr_view.to_uint() ! {
+            let bad = hdr_view.to_string()
+            throw .protocol("Invalid HMSG header size '%{bad}'")
+        }
+        let total_size = total_view.to_uint() ! {
+            let bad = total_view.to_string()
+            throw .protocol("Invalid HMSG total size '%{bad}'")
+        }
         if hdr_size > total_size {
             throw .protocol("HMSG header size %{hdr_size} exceeds total size %{total_size}")
         }
 
-        let raw = this.read_payload(total_size) !>
-        let hdr_raw = raw.range(0, hdr_size)
-        let payload = raw.range(hdr_size, total_size - hdr_size)
-        let parsed = parse_headers(hdr_raw) !>
+        // Materialize subject & reply before ensure_payload may compact data_in
+        let subject = line.view(s1, l1).to_string()
+        let reply = l5 > 0 ? line.view(s3, l3).to_string() : ""
+
+        this.ensure_payload(total_size) !>
+        let offset = this.read_offset
+        let parsed = parse_headers_bytes(this.data_in.view(offset, hdr_size)) !>
+        let payload_len = total_size - hdr_size
+        let payload = payload_len > 0 ? this.data_in.range(offset + hdr_size, payload_len) : ""
+        this.read_offset = offset + total_size + 2
+        this.stat_in_msgs++
+        this.stat_in_bytes += total_size
         return Message {
             subject: subject
             reply: reply
             payload: payload
             headers: parsed.headers
+            all_headers: parsed.all_headers
             sid: sid
             status: parsed.status
+            status_description: parsed.status_description
             client: this
         }
     }
 
-    fn write_raw(data: local &[u8]) !Error {
-        this.write_sem.acquire(this.config.timeout_ms) ! {
+    fn acquire_write(cancel: ?sync.CancelToken (null)) !Error {
+        this.write_sem.acquire(this.config.timeout_ms, cancel) ! {
             if E is .timeout : throw .timeout("Timed out waiting to write to NATS socket")
+            if E is .cancelled : throw .closed("Write operation was cancelled")
             throw .closed("The NATS client is closed")
         }
-        defer this.write_sem.release()
+    }
+
+    fn check_writable() !Error {
         if this.closed : throw .closed("The NATS client is closed")
+        if this.reconnecting : throw .connect("The NATS client is currently reconnecting")
+    }
+
+    fn write_pong() !Error {
+        this.acquire_write() !>
+        defer this.write_sem.release()
+        this.check_writable() !>
+        this.write_socket_locked("PONG\r\n") !>
+    }
+
+    fn write_socket_locked(data: local &[u8]) !Error {
         this.con.write(data) ! {
             if E is .timeout : throw .timeout("Timed out writing to NATS server")
             if E is .closed || E is .cancelled {
@@ -660,38 +1453,66 @@ class InboxWaiter {
         }
     }
 
-    fn read_line() String !Error {
+    fn shrink_write_buffers() {
+        this.write_buf.clear()
+        if this.write_buf.size > SHRINK_WRITE_THRESHOLD {
+            this.write_buf = ByteBuffer.new(1024)
+        }
+        this.hdr_buf.clear()
+        if this.hdr_buf.size > RECV_CHUNK {
+            this.hdr_buf = ByteBuffer.new(256)
+        }
+    }
+
+    fn maybe_shrink_recv_buf() {
+        if this.read_offset >= this.data_in.length {
+            this.read_offset = 0
+            if this.data_in.size > SHRINK_RECV_THRESHOLD {
+                this.data_in = ByteBuffer.new(RECV_CHUNK)
+            } else {
+                this.data_in.clear()
+            }
+        }
+    }
+
+    fn read_line_span() (uint, uint) !Error {
+        let max_line = this.config.max_control_line
         let searched: uint = 0
         while true {
             let buf = this.data_in
             let start = this.read_offset
             let found = buf.index_of('\n', start + searched) ! {
                 searched = buf.length - start
+                if max_line > 0 && searched > max_line {
+                    throw .protocol("NATS control line exceeds max_control_line limit (%{max_line} bytes)")
+                }
                 this.fill() !>
                 continue
             }
             let length = found - start
             if length > 0 && buf.get(found - 1) == '\r' : length--
+            if max_line > 0 && length > max_line {
+                throw .protocol("NATS control line exceeds max_control_line limit (%{max_line} bytes)")
+            }
             this.read_offset = found + 1
-            return buf.range(start, length)
+            return (start, length)
         }
     }
 
-    fn read_payload(length: uint) String !Error {
-        this.ensure(length + 2) !>
-        let buf = this.data_in
-        let offset = this.read_offset
-        if buf.get(offset + length) != '\r' || buf.get(offset + length + 1) != '\n' {
-            throw .protocol("Expected CRLF after NATS message payload")
+    fn ensure_payload(length: uint) !Error {
+        if this.config.max_incoming_payload > 0 && length > this.config.max_incoming_payload {
+            throw .protocol("Incoming NATS payload size %{length} exceeds max_incoming_payload %{this.config.max_incoming_payload}")
         }
-        let data = buf.range(offset, length)
-        this.read_offset = offset + length + 2
-        return data
-    }
-
-    fn ensure(amount: uint) !Error {
-        while this.data_in.length - this.read_offset < amount {
+        if length > uint.$max - 2 {
+            throw .protocol("Incoming NATS payload size %{length} overflows frame length")
+        }
+        let needed = length + 2
+        while this.data_in.length - this.read_offset < needed {
             this.fill() !>
+        }
+        let offset = this.read_offset
+        if this.data_in.get(offset + length) != '\r' || this.data_in.get(offset + length + 1) != '\n' {
+            throw .protocol("Expected CRLF after NATS message payload")
         }
     }
 
@@ -710,30 +1531,48 @@ class InboxWaiter {
             }
             throw .connect("Failed to read bytes from NATS server")
         }
+        if count == 0 {
+            throw .closed("The NATS server closed the connection (EOF)")
+        }
         buf.skip(count)
     }
 }
 
-fn first_token(line: String) String {
-    let i: uint = 0
-    while i < line.length {
-        let ch = line[i]
-        if ch == ' ' || ch == '\t' : return line.range(0, i)
-        i++
-    }
-    return line
+fn next_token_span(data: local &[u8], pos: uint) (uint, uint) {
+    let len = data.length
+    let i = pos
+    while i < len && (data[i] == ' ' || data[i] == '\t') : i++
+    let start = i
+    while i < len && data[i] != ' ' && data[i] != '\t' : i++
+    return (start, i - start)
 }
 
-fn split_fields(line: String) Array[String] {
-    let parts = Array[String]{}
-    let len = line.length
-    let i: uint = 0
-    while i < len {
-        while i < len && (line[i] == ' ' || line[i] == '\t') : i++
-        if i >= len : break
-        let start = i
-        while i < len && line[i] != ' ' && line[i] != '\t' : i++
-        parts.append(line.range(start, i - start))
+fn compute_deadline_ms(timeout_ms: uint) uint {
+    if timeout_ms == 0 : return 0
+    let now = time.mono_ms()
+    if timeout_ms > uint.$max - now : return uint.$max
+    return now + timeout_ms
+}
+
+fn add_unique_endpoint(list: Array[ServerEndpoint], ep: ServerEndpoint) {
+    each list as item {
+        if item.url == ep.url : return
     }
-    return parts
+    list.append(ep)
+}
+
+fn shuffle_endpoints(list: Array[ServerEndpoint]) {
+    let n = list.length
+    if n <= 1 : return
+    let i = n - 1
+    while i > 0 {
+        let j = random.below(i + 1)
+        if j != i {
+            let a = list.get(i) ! break
+            let b = list.get(j) ! break
+            list.set(i, b) _
+            list.set(j, a) _
+        }
+        i--
+    }
 }

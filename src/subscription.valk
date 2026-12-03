@@ -2,8 +2,9 @@ use valk.sync
 
 /// An active NATS subscription backed by a coroutine-friendly channel.
 ///
-/// Call `next` to receive incoming messages, `unsubscribe` to stop receiving (optionally after
-/// `max_msgs` messages), or `drain` to process in-flight messages before closing.
+/// Call `next` or `next_batch` to receive incoming messages, `unsubscribe` to stop receiving
+/// (optionally after `max_msgs` messages), `set_pending_limits` to tune slow-consumer bounds,
+/// or `drain` to process in-flight messages before closing.
 + class Subscription {
     /// The subject pattern this subscription listens on.
     + subject: String
@@ -21,28 +22,41 @@ use valk.sync
     client: Client
     messages: Deque[Message] (.{})
     ready: sync.Channel[bool]
+    pending_byte_count: uint (0)
+    dropped_count: uint (0)
+    max_pending_msgs: uint (65536)
+    max_pending_bytes: uint (67108864)
 
     /// Waits for and returns the next message on this subscription.
     ///
-    /// `timeout_ms` 0 waits forever. Throws `timeout` when `timeout_ms` passes without a message,
-    /// and `closed` once the subscription is unsubscribed/closed and all buffered messages have
-    /// been read.
-    + fn next(timeout_ms: uint (0)) Message !Error {
+    /// `timeout_ms` 0 waits forever. Optionally accepts a `cancel` token to abort the wait.
+    /// Throws `timeout` when `timeout_ms` passes without a message, and `closed` once the
+    /// subscription is unsubscribed/closed and all buffered messages have been read (or when
+    /// `cancel` fires).
+    + fn next(timeout_ms: uint (0), cancel: ?sync.CancelToken (null)) Message !Error {
         if this.dropped {
             throw .closed("Subscription on '%{this.subject}' is closed")
         }
-        this.ready.recv(timeout_ms) ! {
+        if isset(cancel) && cancel.is_cancelled() {
+            throw .closed("Wait on subscription '%{this.subject}' was cancelled")
+        }
+        this.ready.recv(timeout_ms, cancel) ! {
             if E is .timeout {
                 throw .timeout("Timed out waiting for message on '%{this.subject}'")
+            }
+            if E is .cancelled {
+                throw .closed("Wait on subscription '%{this.subject}' was cancelled")
             }
             throw .closed("Subscription on '%{this.subject}' is closed")
         }
         if this.dropped {
             throw .closed("Subscription on '%{this.subject}' is closed")
         }
-        return this.messages.pop_front() ! {
+        let msg = this.messages.pop_front() ! {
             throw .closed("Subscription on '%{this.subject}' is closed")
         }
+        this.subtract_pending_bytes(msg.payload.length)
+        return msg
     }
 
     /// Returns the next buffered message without waiting, or null when none is queued yet.
@@ -59,12 +73,51 @@ use valk.sync
         if this.dropped {
             throw .closed("Subscription on '%{this.subject}' is closed")
         }
-        return this.messages.pop_front() !? null
+        let msg = this.messages.pop_front() ! return null
+        this.subtract_pending_bytes(msg.payload.length)
+        return msg
+    }
+
+    /// Waits for at least one message and drains up to `max` buffered messages into `out`.
+    ///
+    /// Returns the number of messages appended to `out`. Useful for high-throughput batch
+    /// consumers that amortize channel wakeups across many queued messages.
+    + fn next_batch(out: Array[Message], max: uint, timeout_ms: uint (0), cancel: ?sync.CancelToken (null)) uint !Error {
+        if max == 0 : return 0
+        let first = this.next(timeout_ms, cancel) !>
+        out.append(first)
+        let count: uint = 1
+        while count < max {
+            let msg = this.try_next() ! break
+            if !isset(msg) : break
+            out.append(msg)
+            count++
+        }
+        return count
+    }
+
+    /// Configures slow-consumer limits for this subscription (`0` disables a limit).
+    ///
+    /// Incoming messages that would exceed `max_msgs` queued messages or `max_bytes` queued
+    /// payload bytes are dropped and counted in `dropped_msgs()` and `Client.stats().dropped`.
+    + fn set_pending_limits(max_msgs: uint, max_bytes: uint) {
+        this.max_pending_msgs = max_msgs
+        this.max_pending_bytes = max_bytes
     }
 
     /// Returns how many messages are currently buffered and ready for `next`.
     + fn pending() uint {
         return this.messages.length
+    }
+
+    /// Returns how many payload bytes are currently buffered in this subscription's queue.
+    + fn pending_bytes() uint {
+        return this.pending_byte_count
+    }
+
+    /// Returns how many incoming messages were dropped on this subscription due to slow-consumer limits.
+    + fn dropped_msgs() uint {
+        return this.dropped_count
     }
 
     /// Unsubscribes from the subject.
@@ -82,6 +135,11 @@ use valk.sync
         this.client.drain_sub(this, timeout_ms) !>
     }
 
+    fn subtract_pending_bytes(n: uint) {
+        if n >= this.pending_byte_count : this.pending_byte_count = 0
+        else : this.pending_byte_count -= n
+    }
+
     // Sets an auto-unsubscribe limit; returns true if the limit was already reached.
     fn set_max_msgs(max: uint) bool {
         this.max_msgs = max
@@ -92,11 +150,30 @@ use valk.sync
         return false
     }
 
+    // Updates max_msgs without closing (used before/after UNSUB socket writes to prevent over-delivery).
+    fn update_max_msgs(max: uint) {
+        this.max_msgs = max
+    }
+
     // Delivers a message from the reader coroutine. Returns true if auto-unsubscribed.
     fn deliver(msg: Message) bool {
         if this.closed || this.dropped : return false
+        if this.max_msgs > 0 && this.received >= this.max_msgs {
+            this.finish()
+            return true
+        }
+        let msg_bytes = msg.payload.length
+        let over_msgs = this.max_pending_msgs > 0 && this.messages.length >= this.max_pending_msgs
+        let over_bytes = this.max_pending_bytes > 0
+            && (msg_bytes > this.max_pending_bytes || this.pending_byte_count > this.max_pending_bytes - msg_bytes)
+        if over_msgs || over_bytes {
+            this.dropped_count++
+            this.client.record_drop(this)
+            return false
+        }
         this.received++
         this.messages.push_back(msg)
+        this.pending_byte_count += msg_bytes
         this.ready.send(true) _
         if this.max_msgs > 0 && this.received >= this.max_msgs {
             this.finish()
@@ -117,6 +194,7 @@ use valk.sync
         this.dropped = true
         this.closed = true
         this.messages.clear()
+        this.pending_byte_count = 0
         this.ready.close()
     }
 }

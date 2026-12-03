@@ -1,6 +1,6 @@
 use valk.crypto
 
-/// Returns whether `subject` is a valid NATS publish subject (no spaces, empty tokens, or wildcards).
+/// Returns whether `subject` is a valid NATS publish subject (no spaces, control bytes, empty tokens, or wildcards).
 + fn is_valid_subject(subject: String) bool {
     return check_subject(subject, false)
 }
@@ -10,35 +10,58 @@ use valk.crypto
     return check_subject(subject, true)
 }
 
-/// Returns whether `queue` is a valid NATS queue group name (non-empty and free of whitespace).
+/// Returns whether `queue` is a valid NATS queue group name (non-empty and free of whitespace/control bytes).
 + fn is_valid_queue(queue: String) bool {
     if queue.length == 0 : return false
     each queue as ch {
-        if is_ws(ch) : return false
+        if is_invalid_token_byte(ch) : return false
     }
     return true
 }
 
 /// Returns whether a NATS subscription `pattern` (supporting `*` and `>`) matches `subject`.
+///
+/// Performs a single-pass zero-allocation byte comparison.
 + fn match_subject(pattern: String, subject: String) bool {
     if !is_valid_sub_subject(pattern) || !is_valid_subject(subject) : return false
-    let p_tokens = pattern.split(".")
-    let s_tokens = subject.split(".")
+    let plen = pattern.length
+    let slen = subject.length
     let pi: uint = 0
-    while pi < p_tokens.length {
-        let p = p_tokens.get(pi) ! return false
-        if p == ">" : return pi < s_tokens.length
-        if pi >= s_tokens.length : return false
-        let s = s_tokens.get(pi) ! return false
-        if p != "*" && p != s : return false
-        pi++
+    let si: uint = 0
+    while pi < plen {
+        let p_end = pi
+        while p_end < plen && pattern[p_end] != '.' : p_end++
+        let p_tok_len = p_end - pi
+
+        // '>' matches one or more remaining tokens (already validated to be the final token)
+        if p_tok_len == 1 && pattern[pi] == '>' : return si < slen
+        if si >= slen : return false
+
+        let s_end = si
+        while s_end < slen && subject[s_end] != '.' : s_end++
+        let s_tok_len = s_end - si
+
+        if !(p_tok_len == 1 && pattern[pi] == '*') {
+            if p_tok_len != s_tok_len : return false
+            let k: uint = 0
+            while k < p_tok_len {
+                if pattern[pi + k] != subject[si + k] : return false
+                k++
+            }
+        }
+
+        pi = p_end < plen ? p_end + 1 : plen
+        si = s_end < slen ? s_end + 1 : slen
     }
-    return p_tokens.length == s_tokens.length
+    return si == slen
 }
 
 /// Returns a unique reply subject such as `_INBOX.<random>`.
+///
+/// If `prefix` is not a valid publish subject, falls back to `"_INBOX"`.
 + fn new_inbox(prefix: String ("_INBOX")) String {
-    return prefix + "." + crypto.hex_encode(crypto.random_bytes(16))
+    let safe_prefix = is_valid_subject(prefix) ? prefix : "_INBOX"
+    return safe_prefix + "." + crypto.hex_encode(crypto.random_bytes(16))
 }
 
 fn check_subject(subject: String, allow_wildcards: bool) bool {
@@ -49,7 +72,7 @@ fn check_subject(subject: String, allow_wildcards: bool) bool {
     while i <= len {
         let at_end = i == len
         let ch: u8 = at_end ? '.' : subject[i]
-        if !at_end && is_ws(ch) : return false
+        if !at_end && is_invalid_token_byte(ch) : return false
         if ch == '.' {
             let token_len = i - token_start
             if token_len == 0 : return false
@@ -76,6 +99,7 @@ fn check_subject(subject: String, allow_wildcards: bool) bool {
     return true
 }
 
-fn is_ws(ch: u8) bool {
-    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+// Rejects ASCII control characters (0x00..=0x20, including space/tab/CR/LF/NUL) and DEL (0x7F).
+fn is_invalid_token_byte(ch: u8) bool {
+    return ch < 0x21 || ch == 0x7F
 }

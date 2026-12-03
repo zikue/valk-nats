@@ -1,0 +1,851 @@
+use nats
+use valk.json
+use valk.sync
+use valk.time
+use valk.fs
+use valk.crypto
+
+class TestEvents {
+    errors: uint (0)
+    proto_errors: uint (0)
+    disconnects: uint (0)
+    reconnects: uint (0)
+    ldm: bool (false)
+    closed: bool (false)
+    observed_reply: String ("")
+}
+
+test "CONNECT no_responders, 503 No Responders, and header status_description" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+    srv.enable_no_responders = true
+
+    let client = nats.Client.connect(srv.url()) ! { println(E.message) assert(false) return }
+    defer client.close()
+
+    // Verify CONNECT sent no_responders: true alongside headers: true
+    let doc = json.decode(srv.last_connect_json) ! { assert(false) return }
+    assert(doc["headers"].bool == true)
+    assert(doc["no_responders"].bool == true)
+
+    // Request with no responder returns .server immediately (503 No Responders)
+    let got_no_resp = false
+    let err_msg = ""
+    client.request("nobody.home", "ping", 2000) ! {
+        got_no_resp = E is .server
+        err_msg = E.message
+    }
+    assert(got_no_resp)
+    assert(err_msg.contains("No responders"))
+
+    // Verify status + status_description parsing (e.g. 100 Idle Heartbeat)
+    let sub = client.subscribe("js.hb") ! { assert(false) return }
+    client.flush() ! { assert(false) return }
+    let hb_hdr = "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 42\r\n\r\n"
+    let raw_frame = "HMSG js.hb " + sub.sid + " " + hb_hdr.length + " " + hb_hdr.length + "\r\n" + hb_hdr + "\r\n"
+    srv.send_raw_to_all(raw_frame)
+
+    let msg = sub.next(2000) ! { println(E.message) assert(false) return }
+    assert(msg.status == "100")
+    assert(msg.status_description == "Idle Heartbeat")
+    assert((msg.header("Nats-Last-Consumer") ?? "") == "42")
+
+    // When headers: false in Config, CONNECT sends no_responders: false
+    let c2 = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: srv.port.to(u32)
+        headers: false
+        no_responders: true
+    }) ! { assert(false) return }
+    defer c2.close()
+    let doc2 = json.decode(srv.last_connect_json) ! { assert(false) return }
+    assert(doc2["headers"].bool == false)
+    assert(doc2["no_responders"].bool == false)
+}
+
+test "Multi-value headers, whitespace preservation, and server headers check" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+
+    let client = nats.Client.connect(srv.url()) ! { assert(false) return }
+    defer client.close()
+
+    let sub = client.subscribe("multi.hdr") ! { assert(false) return }
+    client.flush() ! { assert(false) return }
+
+    // Headers container operations
+    let hdrs = nats.Headers.new()
+    assert(hdrs.is_empty())
+    hdrs.add("X-Tag", "alpha")
+    hdrs.add("X-Tag", "beta")
+    hdrs.add("X-Tag", "gamma")
+    hdrs.set("X-Single", "one")
+    hdrs.set("X-Trailing", "keep-trailing   ")
+    assert(hdrs.length == 3)
+    assert(hdrs.has("X-Tag"))
+    assert((hdrs.get("X-Tag") ?? "") == "alpha")
+    assert(hdrs.values("X-Tag").length == 3)
+    let map_view = hdrs.to_map()
+    assert((map_view.get("X-Tag") !? "") == "alpha")
+
+    client.publish_with_headers("multi.hdr", "body", hdrs) ! { println(E.message) assert(false) return }
+    let m1 = sub.next(2000) ! { println(E.message) assert(false) return }
+    assert((m1.header("X-Tag") ?? "") == "alpha")
+    let vals = m1.header_values("X-Tag")
+    assert(vals.length == 3)
+    assert((vals.get(0) !? "") == "alpha")
+    assert((vals.get(1) !? "") == "beta")
+    assert((vals.get(2) !? "") == "gamma")
+    // Trailing whitespace preserved!
+    assert((m1.header("X-Trailing") ?? "") == "keep-trailing   ")
+
+    // Leading tab trimmed on parse while trailing whitespace is preserved
+    let tab_hdr = "NATS/1.0\r\nX-Tab:\t  padded  \r\n\r\n"
+    let raw_hmsg = "HMSG multi.hdr " + sub.sid + " " + tab_hdr.length + " " + tab_hdr.length + "\r\n" + tab_hdr + "\r\n"
+    srv.send_raw_to_all(raw_hmsg)
+    let m2 = sub.next(2000) ! { assert(false) return }
+    assert((m2.header("X-Tab") ?? "") == "padded  ")
+
+    // Invalid header keys (space, tab, colon, control char, empty) and values (\r, \n, \0) rejected
+    let bad1 = false
+    client.publish("multi.hdr", "x", "", .{ "Bad Key" => "v" }) ! { bad1 = E is .protocol }
+    assert(bad1)
+    let bad2 = false
+    client.publish("multi.hdr", "x", "", .{ "Bad\tKey" => "v" }) ! { bad2 = E is .protocol }
+    assert(bad2)
+    let bad3 = false
+    client.publish("multi.hdr", "x", "", .{ "Bad:Key" => "v" }) ! { bad3 = E is .protocol }
+    assert(bad3)
+    let bad4 = false
+    client.publish("multi.hdr", "x", "", .{ "" => "v" }) ! { bad4 = E is .protocol }
+    assert(bad4)
+    let bad5 = false
+    client.publish("multi.hdr", "x", "", .{ "X-Key" => "bad\x00val" }) ! { bad5 = E is .protocol }
+    assert(bad5)
+
+    // Publishing headers when server advertises headers: false throws .protocol
+    let no_hdr_srv = FakeServer.start()
+    defer no_hdr_srv.stop()
+    no_hdr_srv.headers = false
+    let c_no_hdr = nats.Client.connect(no_hdr_srv.url()) ! { assert(false) return }
+    defer c_no_hdr.close()
+    let rejected_hdr = false
+    c_no_hdr.publish("foo.bar", "hi", "", .{ "X-A" => "1" }) ! { rejected_hdr = E is .protocol }
+    assert(rejected_hdr)
+}
+
+test "Auth error classification does not misclassify user subject permissions" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+    // Subject contains "user": previously misclassified as .auth!
+    srv.reject_subject = "user.profile"
+
+    let client = nats.Client.connect(srv.url()) ! { assert(false) return }
+    defer client.close()
+
+    client.publish("user.profile", "data") ! { assert(false) return }
+    let got_server_not_auth = false
+    client.flush(2000) ! {
+        got_server_not_auth = E is .server
+    }
+    assert(got_server_not_auth)
+}
+
+test "Zero-copy bytes API, pipelined Batch, and Subscription.next_batch" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+
+    let client = nats.Client.connect(srv.url()) ! { assert(false) return }
+    defer client.close()
+
+    let sub = client.subscribe("perf.>") ! { assert(false) return }
+    client.flush() ! { assert(false) return }
+
+    // Zero-copy publish_bytes from ByteBuffer slice
+    let bb = ByteBuffer.new(32)
+    bb.write("bin\x00\r\ndata")
+    client.publish_bytes("perf.bin", bb) ! { println(E.message) assert(false) return }
+    let m_bin = sub.next(2000) ! { assert(false) return }
+    assert(m_bin.payload == "bin\x00\r\ndata")
+
+    // Pipelined Batch with mixed PUB, HPUB, multi-value headers, and publish_msg
+    let batch = nats.Batch.new(1024)
+    assert(batch.is_empty())
+    let i: uint = 0
+    while i < 20 {
+        batch.publish("perf.item", "msg-" + i) ! { assert(false) return }
+        i++
+    }
+    let bh = nats.Headers.new()
+    bh.add("X-Batch", "1")
+    bh.add("X-Batch", "2")
+    batch.publish_with_headers("perf.hdr", "with-hdr", bh) ! { assert(false) return }
+    assert(batch.length == 21)
+    assert(batch.bytes > 0)
+
+    client.send_batch(batch) ! { println(E.message) assert(false) return }
+    client.flush() ! { assert(false) return }
+
+    // Drain using next_batch into a reusable Array
+    let out = Array[nats.Message]{}
+    let total_got: uint = 0
+    while total_got < 21 {
+        out.clear()
+        let n = sub.next_batch(out, 10, 2000) ! { println(E.message) assert(false) return }
+        assert(n > 0 && n <= 10)
+        total_got += n
+        if total_got == 21 {
+            let last = out.get(out.length - 1) ! { assert(false) return }
+            assert(last.subject == "perf.hdr")
+            assert(last.payload == "with-hdr")
+            assert(last.header_values("X-Batch").length == 2)
+        }
+    }
+    assert(total_got == 21)
+
+    // Reuse batch after clear()
+    batch.clear()
+    assert(batch.is_empty())
+    assert(batch.length == 0)
+    batch.publish_bytes("perf.reused", "again") ! { assert(false) return }
+    client.send_batch(batch) ! { assert(false) return }
+    let m_reused = sub.next(2000) ! { assert(false) return }
+    assert(m_reused.payload == "again")
+
+    // Zero-copy request_bytes and respond_bytes
+    let svc = client.subscribe("echo.bin") ! { assert(false) return }
+    client.flush() ! { assert(false) return }
+    let worker = co serve_echo_bytes(svc)
+    let req_buf = ByteBuffer.new(16)
+    req_buf.write("xy\x00z")
+    let reply = client.request_bytes("echo.bin", req_buf, 2000) ! { println(E.message) assert(false) return }
+    assert(reply.payload == "OK:xy\x00z")
+    await worker
+
+    // Client.stats() reflects traffic accurately
+    let st = client.stats()
+    assert(st.out_msgs >= 24)
+    assert(st.in_msgs >= 24)
+    assert(st.out_bytes > 0)
+    assert(st.in_bytes > 0)
+    assert(st.dropped == 0)
+}
+
+fn serve_echo_bytes(sub: nats.Subscription) {
+    let req = sub.next(2000) ! return
+    let resp_buf = ByteBuffer.new(32)
+    resp_buf.write("OK:")
+    resp_buf.write(req.payload)
+    req.respond_bytes(resp_buf) _
+}
+
+test "Slow-consumer pending limits drop excess messages and update stats" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+
+    let ev = TestEvents {}
+    let client = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: srv.port.to(u32)
+        on_error: fn(_c: nats.Client, _e: nats.Error) {
+            ev.errors++
+        }
+    }) ! { assert(false) return }
+    defer client.close()
+
+    // Limit by message count (max 3 msgs)
+    let sub1 = client.subscribe("slow.count") ! { assert(false) return }
+    sub1.set_pending_limits(3, 0)
+    client.flush() ! { assert(false) return }
+
+    let i: uint = 0
+    while i < 10 {
+        client.publish("slow.count", "m" + i) ! { assert(false) return }
+        i++
+    }
+    client.flush() ! { assert(false) return }
+
+    assert(sub1.pending() == 3)
+    assert(sub1.dropped_msgs() == 7)
+    assert(sub1.pending_bytes() == 6) // "m0", "m1", "m2" = 6 bytes
+    assert(client.stats().dropped == 7)
+    assert(ev.errors == 7)
+
+    assert((sub1.next(1000) ! { assert(false) return }).payload == "m0")
+    assert(sub1.pending_bytes() == 4)
+    assert((sub1.next(1000) ! { assert(false) return }).payload == "m1")
+    assert((sub1.next(1000) ! { assert(false) return }).payload == "m2")
+    assert(sub1.pending_bytes() == 0)
+
+    // Limit by byte count (max 10 bytes)
+    let sub2 = client.subscribe("slow.bytes") ! { assert(false) return }
+    sub2.set_pending_limits(0, 10)
+    client.flush() ! { assert(false) return }
+
+    client.publish("slow.bytes", "12345") ! { assert(false) return } // 5 bytes (kept)
+    client.publish("slow.bytes", "67890") ! { assert(false) return } // 10 bytes (kept)
+    client.publish("slow.bytes", "x") ! { assert(false) return }     // 11 bytes (dropped)
+    client.flush() ! { assert(false) return }
+
+    assert(sub2.pending() == 2)
+    assert(sub2.pending_bytes() == 10)
+    assert(sub2.dropped_msgs() == 1)
+    assert(client.stats().dropped == 8)
+}
+
+test "Wire-reader DoS bounds and malformed server frames" {
+    // 1. INFOBOGUS during handshake rejected as .protocol
+    let s1 = FakeServer.start()
+    defer s1.stop()
+    s1.custom_greeting = "INFOBOGUS {}\r\n"
+    s1.close_after_greeting = true
+    let got_infobogus = false
+    nats.Client.connect(s1.url()) ! { got_infobogus = E is .protocol }
+    assert(got_infobogus)
+
+    // 2. Control line exceeding max_control_line during handshake rejected
+    let s2 = FakeServer.start()
+    defer s2.stop()
+    let huge = ByteBuffer.new(512)
+    huge.write("INFO {\"server_id\":\"")
+    let j: uint = 0
+    while j < 300 {
+        huge.write_byte('A')
+        j++
+    }
+    huge.write("\"}\r\n")
+    s2.custom_greeting = huge.into_string()
+    s2.close_after_greeting = true
+    let got_line_too_long = false
+    nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: s2.port.to(u32)
+        max_control_line: 128
+    }) ! { got_line_too_long = E is .protocol }
+    assert(got_line_too_long)
+
+    // 3. Oversized incoming MSG payload exceeding max_incoming_payload
+    let s3 = FakeServer.start()
+    defer s3.stop()
+    let ev3 = TestEvents {}
+    let c3 = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: s3.port.to(u32)
+        max_incoming_payload: 64
+        on_error: fn(_c: nats.Client, err: nats.Error) {
+            if err is .protocol : ev3.proto_errors++
+        }
+    }) ! { assert(false) return }
+    defer c3.close()
+    s3.send_raw_to_all("MSG foo 1 128\r\n")
+    time.sleep_ms(50)
+    assert(c3.closed)
+    assert(ev3.proto_errors == 1)
+
+    // 4. Overflow payload size (uint.$max) rejected safely without wraparound
+    let s4 = FakeServer.start()
+    defer s4.stop()
+    let ev4 = TestEvents {}
+    let c4 = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: s4.port.to(u32)
+        max_incoming_payload: 0
+        on_error: fn(_c: nats.Client, err: nats.Error) {
+            if err is .protocol : ev4.proto_errors++
+        }
+    }) ! { assert(false) return }
+    defer c4.close()
+    s4.send_raw_to_all("MSG foo 1 18446744073709551615\r\n")
+    time.sleep_ms(50)
+    assert(c4.closed)
+    assert(ev4.proto_errors == 1)
+
+    // 5. HMSG with hdr_size > total_size rejected
+    let s5 = FakeServer.start()
+    defer s5.stop()
+    let ev5 = TestEvents {}
+    let c5 = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: s5.port.to(u32)
+        on_error: fn(_c: nats.Client, err: nats.Error) {
+            if err is .protocol : ev5.proto_errors++
+        }
+    }) ! { assert(false) return }
+    defer c5.close()
+    s5.send_raw_to_all("HMSG foo 1 20 10\r\n")
+    time.sleep_ms(50)
+    assert(c5.closed)
+    assert(ev5.proto_errors == 1)
+
+    // 6. Unknown command in read_loop rejected as .protocol
+    let s6 = FakeServer.start()
+    defer s6.stop()
+    let ev6 = TestEvents {}
+    let c6 = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: s6.port.to(u32)
+        on_error: fn(_c: nats.Client, err: nats.Error) {
+            if err is .protocol : ev6.proto_errors++
+        }
+    }) ! { assert(false) return }
+    defer c6.close()
+    s6.send_raw_to_all("BOGUSCMD 123\r\n")
+    time.sleep_ms(50)
+    assert(c6.closed)
+    assert(ev6.proto_errors == 1)
+
+    // 7. MSG missing trailing CRLF rejected
+    let s7 = FakeServer.start()
+    defer s7.stop()
+    let ev7 = TestEvents {}
+    let c7 = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: s7.port.to(u32)
+        on_error: fn(_c: nats.Client, err: nats.Error) {
+            if err is .protocol : ev7.proto_errors++
+        }
+    }) ! { assert(false) return }
+    defer c7.close()
+    s7.send_raw_to_all("MSG foo 1 3\r\nabcXX")
+    time.sleep_ms(50)
+    assert(c7.closed)
+    assert(ev7.proto_errors == 1)
+}
+
+test "Ergonomics: custom inbox_prefix, publish_msg, request_msg, request_many, and CancelToken" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+
+    let client = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: srv.port.to(u32)
+        inbox_prefix: "_CUSTOM_INBOX"
+    }) ! { assert(false) return }
+    defer client.close()
+
+    // Verify custom inbox_prefix and request_msg / publish_msg with multi-value headers
+    let svc = client.subscribe("svc.echo") ! { assert(false) return }
+    client.flush() ! { assert(false) return }
+    let ev = TestEvents {}
+    let worker = co serve_echo_hop(svc, ev)
+
+    let req_msg = nats.Message {
+        subject: "svc.echo"
+        payload: "hello"
+        all_headers: .{ "X-Hop" => .{ "client" } }
+    }
+    let reply = client.request_msg(req_msg, 2000) ! { println(E.message) assert(false) return }
+    await worker
+    assert(ev.observed_reply.starts_with("_CUSTOM_INBOX."))
+    assert(reply.payload == "got:hello")
+    assert(reply.header_values("X-Hop").length == 2)
+
+    // publish_msg forwarding
+    let fwd_sub = client.subscribe("fwd.target") ! { assert(false) return }
+    client.flush() ! { assert(false) return }
+    let fwd_msg = nats.Message {
+        subject: "fwd.target"
+        payload: reply.payload
+        all_headers: reply.all_headers
+    }
+    client.publish_msg(fwd_msg) ! { assert(false) return }
+    let got_fwd = fwd_sub.next(2000) ! { assert(false) return }
+    assert(got_fwd.payload == "got:hello")
+    assert(got_fwd.header_values("X-Hop").length == 2)
+
+    // Scatter-gather request_many with 3 responders
+    let r1 = client.subscribe("scatter.q") ! { assert(false) return }
+    let r2 = client.subscribe("scatter.q") ! { assert(false) return }
+    let r3 = client.subscribe("scatter.q") ! { assert(false) return }
+    client.flush() ! { assert(false) return }
+
+    let w1 = co respond_once(r1, "r1")
+    let w2 = co respond_once(r2, "r2")
+    let w3 = co respond_once(r3, "r3")
+
+    let replies = client.request_many("scatter.q", "ping", 3, 2000) ! { println(E.message) assert(false) return }
+    assert(replies.length == 3)
+    await w1
+    await w2
+    await w3
+
+    // CancelToken cancels blocked Subscription.next and Client.request cleanly
+    let quiet = client.subscribe("quiet.cancel") ! { assert(false) return }
+    client.flush() ! { assert(false) return }
+    let tok1 = sync.CancelToken.new() ! { assert(false) return }
+    tok1.cancel_after(40)
+    let sub_cancelled = false
+    quiet.next(5000, tok1) ! { sub_cancelled = E is .closed }
+    assert(sub_cancelled)
+
+    let tok2 = sync.CancelToken.new() ! { assert(false) return }
+    tok2.cancel_after(40)
+    let req_cancelled = false
+    client.request("nobody.cancel", "hi", 5000, null, tok2) ! { req_cancelled = E is .closed }
+    assert(req_cancelled)
+
+    // Pre-cancelled token on flush throws immediately
+    let tok3 = sync.CancelToken.new() ! { assert(false) return }
+    tok3.cancel()
+    let flush_cancelled = false
+    client.flush(5000, tok3) ! { flush_cancelled = E is .closed }
+    assert(flush_cancelled)
+}
+
+fn serve_echo_hop(svc: nats.Subscription, ev: TestEvents) {
+    let req = svc.next(2000) ! return
+    ev.observed_reply = req.reply
+    let resp_hdrs = nats.Headers.new()
+    each req.header_values("X-Hop") as v : resp_hdrs.add("X-Hop", v)
+    resp_hdrs.add("X-Hop", "worker")
+    req.respond_with_headers("got:" + req.payload, resp_hdrs) _
+}
+
+fn respond_once(sub: nats.Subscription, body: String) {
+    let m = sub.next(2000) ! return
+    m.respond(body) _
+}
+
+test "Concurrent flushes and concurrent drain synchronization" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+
+    let client = nats.Client.connect(srv.url()) ! { assert(false) return }
+    let f1 = co run_flush(client)
+    let f2 = co run_flush(client)
+    let f3 = co run_flush(client)
+    let f4 = co run_flush(client)
+    assert(await f1)
+    assert(await f2)
+    assert(await f3)
+    assert(await f4)
+
+    // Concurrent drains both wait until drain completes
+    let sub = client.subscribe("drain.concurrent") ! { assert(false) return }
+    client.flush() ! { assert(false) return }
+    client.publish("drain.concurrent", "last-msg") ! { assert(false) return }
+    let d1 = co run_drain(client)
+    let d2 = co run_drain(client)
+    assert(await d1)
+    assert(await d2)
+    assert(client.closed)
+    assert((sub.next(1000) ! { assert(false) return }).payload == "last-msg")
+}
+
+fn run_flush(c: nats.Client) bool {
+    c.flush(2000) ! return false
+    return true
+}
+
+fn run_drain(c: nats.Client) bool {
+    c.drain(2000) ! return false
+    return true
+}
+
+test "Periodic PING keepalive sends pings and disconnects stale connection" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+
+    let ev = TestEvents {}
+    let client = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: srv.port.to(u32)
+        ping_interval_ms: 35
+        max_pings_out: 2
+        on_disconnect: fn(_c: nats.Client, _reason: String) {
+            ev.disconnects++
+        }
+        on_closed: fn(_c: nats.Client) {
+            ev.closed = true
+        }
+    }) ! { assert(false) return }
+    defer client.close()
+
+    // Let a couple periodic keepalive PINGs succeed
+    time.sleep_ms(100)
+    assert(!client.closed)
+    assert(srv.pings_received >= 3) // 1 handshake + >=2 keepalive
+
+    // Now drop PONGs -> client detects stale connection after max_pings_out
+    srv.drop_pongs = true
+    let waited: uint = 0
+    while !client.closed && waited < 1000 {
+        time.sleep_ms(20)
+        waited += 20
+    }
+    assert(client.closed)
+    assert(ev.disconnects >= 1)
+    assert(ev.closed)
+    assert(client.last_error.contains("Stale"))
+}
+
+test "Cluster failover, automatic reconnect, re-subscription, and Lame Duck Mode" {
+    let s1 = FakeServer.start()
+    defer s1.stop()
+    let s2 = FakeServer.start()
+    defer s2.stop()
+
+    s1.server_id = "SRV-1"
+    s1.cluster = "test-cluster"
+    s1.domain = "hub"
+    s1.connect_urls = .{ "127.0.0.1:" + s1.port, "127.0.0.1:" + s2.port }
+
+    s2.server_id = "SRV-2"
+    s2.cluster = "test-cluster"
+    s2.domain = "hub"
+    s2.connect_urls = .{ "127.0.0.1:" + s1.port, "127.0.0.1:" + s2.port }
+
+    let ev = TestEvents {}
+    let reconnected_ch = sync.Channel[bool].new(1) ! { assert(false) return }
+
+    let client = nats.Client.connect_with(nats.Config {
+        servers: .{ s1.url(), s2.url() }
+        randomize_servers: false
+        reconnect: true
+        max_reconnects: 10
+        reconnect_wait_ms: 25
+        ping_interval_ms: 0
+        on_disconnect: fn(_c: nats.Client, _reason: String) {
+            ev.disconnects++
+        }
+        on_reconnect: fn(_c: nats.Client) {
+            ev.reconnects++
+            reconnected_ch.send(true) _
+        }
+        on_lame_duck: fn(_c: nats.Client) {
+            ev.ldm = true
+        }
+        on_closed: fn(_c: nats.Client) {
+            ev.closed = true
+        }
+    }) ! { println(E.message) assert(false) return }
+
+    assert(client.info.server_id == "SRV-1")
+    assert(client.info.cluster == "test-cluster")
+    assert(client.info.domain == "hub")
+    assert(client.info.client_ip == "127.0.0.1")
+
+    // Subscribe and set up a limited max_msgs sub before failover
+    let sub = client.subscribe("failover.topic") ! { assert(false) return }
+    let limited = client.subscribe("failover.limited") ! { assert(false) return }
+    limited.unsubscribe(3) ! { assert(false) return }
+    client.flush() ! { assert(false) return }
+
+    // Receive 1 of 3 on s1
+    client.publish("failover.limited", "one") ! { assert(false) return }
+    assert((limited.next(2000) ! { assert(false) return }).payload == "one")
+
+    // Server 1 enters Lame Duck Mode
+    s1.send_ldm()
+    time.sleep_ms(40)
+    assert(ev.ldm)
+    assert(client.info.ldm)
+
+    // Stop server 1 -> client automatically reconnects to server 2 and restores subscriptions!
+    s1.stop()
+    reconnected_ch.recv(3000) ! { println("Reconnect timed out") assert(false) return }
+    assert(ev.disconnects >= 1)
+    assert(ev.reconnects == 1)
+    assert(client.info.server_id == "SRV-2")
+    assert(client.stats().reconnects == 1)
+
+    // Publish on server 2 via another client -> re-subscribed subs receive it!
+    let pub2 = nats.Client.connect(s2.url()) ! { assert(false) return }
+    defer pub2.close()
+    client.flush() ! { assert(false) return }
+
+    pub2.publish("failover.topic", "after-failover") ! { assert(false) return }
+    assert((sub.next(2000) ! { assert(false) return }).payload == "after-failover")
+
+    // Limited sub had 2 remaining messages (3 - 1 = 2)
+    pub2.publish("failover.limited", "two") ! { assert(false) return }
+    pub2.publish("failover.limited", "three") ! { assert(false) return }
+    pub2.publish("failover.limited", "four-ignored") ! { assert(false) return }
+    pub2.flush() ! { assert(false) return }
+    assert((limited.next(2000) ! { assert(false) return }).payload == "two")
+    assert((limited.next(2000) ! { assert(false) return }).payload == "three")
+    assert(limited.closed)
+
+    client.close()
+    assert(ev.closed)
+}
+
+test "NKey, JWT, .creds file, and custom sign_nonce authentication" {
+    // 0. RFC 8032 Ed25519 vector interoperability with official NATS nkeys encoding
+    let vec_seed = "SUAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YALCA"
+    let vec_pub = nats.nkey_public_from_seed(vec_seed) ! { println(E.message) assert(false) return }
+    assert(vec_pub == "UDLVVGABQKYQVN6VJP7NHSLEA45A5YLS6PNKMIZFV4BBU2HXA5IRUVAL")
+
+    // 1. NKey seed generation, public derivation, signing, verification
+    let seed = nats.nkey_generate_user_seed() ! { println(E.message) assert(false) return }
+    assert(seed.starts_with("SU"))
+    assert(seed.length == 58)
+
+    let pub_nkey = nats.nkey_public_from_seed(seed) ! { println(E.message) assert(false) return }
+    assert(pub_nkey.starts_with("U"))
+    assert(pub_nkey.length == 56)
+
+    let sig = nats.nkey_sign(seed, "hello-nonce") ! { println(E.message) assert(false) return }
+    assert(sig.length == 64)
+    assert(nats.nkey_verify(pub_nkey, "hello-nonce", sig))
+    assert(!nats.nkey_verify(pub_nkey, "wrong-nonce", sig))
+
+    // Bad seed checksum rejected
+    let bad_seed_err = false
+    nats.nkey_public_from_seed("SUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") ! {
+        bad_seed_err = E is .auth
+    }
+    assert(bad_seed_err)
+
+    // 2. End-to-end NKey auth against FakeServer
+    let srv_nkey = FakeServer.start()
+    defer srv_nkey.stop()
+    srv_nkey.required_nkey = pub_nkey
+    srv_nkey.nonce = "server-challenge-987654321"
+
+    let c_nkey = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: srv_nkey.port.to(u32)
+        nkey_seed: seed
+    }) ! { println(E.message) assert(false) return }
+    c_nkey.flush() ! { assert(false) return }
+    let connect_nkey_doc = json.decode(srv_nkey.last_connect_json) ! { assert(false) return }
+    assert(connect_nkey_doc["nkey"].string == pub_nkey)
+    assert(connect_nkey_doc["sig"].string.length > 0)
+    c_nkey.close()
+
+    // Wrong NKey seed fails with .auth
+    let other_seed = nats.nkey_generate_user_seed() ! { assert(false) return }
+    let wrong_nkey = false
+    nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: srv_nkey.port.to(u32)
+        nkey_seed: other_seed
+    }) ! { wrong_nkey = E is .auth }
+    assert(wrong_nkey)
+
+    // 3. End-to-end .creds file (JWT + NKey seed) authentication
+    let fake_jwt = "eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ.eyJzdWIiOiJ1c2VyMSJ9.sig"
+    let creds_text = "-----BEGIN NATS USER JWT-----\n" + fake_jwt + "\n------END NATS USER JWT------\n\n" +
+        "-----BEGIN USER NKEY SEED-----\n" + seed + "\n------END USER NKEY SEED------\n"
+    let parsed_jwt, parsed_seed = nats.parse_creds(creds_text) ! { println(E.message) assert(false) return }
+    assert(parsed_jwt == fake_jwt)
+    assert(parsed_seed == seed)
+
+    let creds_path = "/tmp/valk_nats_test_" + crypto.hex_encode(crypto.random_bytes(8)) + ".creds"
+    fs.write(creds_path, creds_text) ! { assert(false) return }
+    defer fs.delete_file(creds_path) _
+
+    let srv_jwt = FakeServer.start()
+    defer srv_jwt.stop()
+    srv_jwt.required_jwt = fake_jwt
+    srv_jwt.required_jwt_pubkey = pub_nkey
+    srv_jwt.nonce = "jwt-nonce-abcdef"
+
+    let c_jwt = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: srv_jwt.port.to(u32)
+        creds_file: creds_path
+    }) ! { println(E.message) assert(false) return }
+    c_jwt.flush() ! { assert(false) return }
+    let jwt_doc = json.decode(srv_jwt.last_connect_json) ! { assert(false) return }
+    assert(jwt_doc["jwt"].string == fake_jwt)
+    assert(jwt_doc["sig"].string.length > 0)
+    assert(jwt_doc["nkey"].string == "")
+    c_jwt.close()
+
+    // 4. Custom sign_nonce callback
+    let c_custom = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: srv_nkey.port.to(u32)
+        nkey: pub_nkey
+        sign_nonce: fn(nonce: String) String !nats.Error {
+            return nats.nkey_sign(seed, nonce) !>
+        }
+    }) ! { println(E.message) assert(false) return }
+    c_custom.flush() ! { assert(false) return }
+    c_custom.close()
+}
+
+test "Initial cluster URL failover, dynamic connect_urls discovery, and inbox reconnect" {
+    // 1. Initial failover when first server is closed and second is live
+    let dead = FakeServer.start()
+    let dead_url = dead.url()
+    dead.stop()
+
+    let live = FakeServer.start()
+    defer live.stop()
+    live.server_id = "LIVE-SRV"
+
+    let c1 = nats.Client.connect(dead_url + ", " + live.url()) ! { println(E.message) assert(false) return }
+    defer c1.close()
+    assert(c1.info.server_id == "LIVE-SRV")
+
+    // 2. Dynamic connect_urls discovery + _INBOX re-subscription after failover
+    let s1 = FakeServer.start()
+    defer s1.stop()
+    let s2 = FakeServer.start()
+    defer s2.stop()
+    s1.server_id = "DISC-1"
+    s2.server_id = "DISC-2"
+    // s1 advertises s2 via INFO.connect_urls even though client only connects to s1
+    s1.connect_urls = .{ "127.0.0.1:" + s1.port, "127.0.0.1:" + s2.port }
+
+    let reconnected = sync.Channel[bool].new(1) ! { assert(false) return }
+    let c2 = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: s1.port.to(u32)
+        reconnect: true
+        max_reconnects: 10
+        reconnect_wait_ms: 25
+        ping_interval_ms: 0
+        on_reconnect: fn(_c: nats.Client) {
+            reconnected.send(true) _
+        }
+    }) ! { println(E.message) assert(false) return }
+    defer c2.close()
+
+    // Initialize _INBOX mux on s1 via a request
+    let r1 = c2.subscribe("svc.ping") ! { assert(false) return }
+    c2.flush() ! { assert(false) return }
+    let w1 = co respond_once(r1, "pong1")
+    assert((c2.request("svc.ping", "hi", 2000) ! { assert(false) return }).payload == "pong1")
+    await w1
+
+    // Kill s1 -> client discovers s2 from connect_urls and re-subscribes _INBOX!
+    s1.stop()
+    reconnected.recv(3000) ! { println("Discovery reconnect timed out") assert(false) return }
+    assert(c2.info.server_id == "DISC-2")
+
+    // Responder on s2 answers request from reconnected client c2
+    let resp_client = nats.Client.connect(s2.url()) ! { assert(false) return }
+    defer resp_client.close()
+    let r2 = resp_client.subscribe("svc.after") ! { assert(false) return }
+    resp_client.flush() ! { assert(false) return }
+    let w2 = co respond_once(r2, "pong2")
+    let after_reply = c2.request("svc.after", "hi2", 2000) ! { println(E.message) assert(false) return }
+    assert(after_reply.payload == "pong2")
+    await w2
+}
+
+test "Batch validation against max_payload and server headers support" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+    srv.max_payload = 10
+    srv.headers = false
+
+    let client = nats.Client.connect(srv.url()) ! { assert(false) return }
+    defer client.close()
+
+    let b1 = nats.Batch.new()
+    b1.publish("foo.bar", "01234567890") ! { assert(false) return }
+    let too_big = false
+    client.send_batch(b1) ! { too_big = E is .protocol }
+    assert(too_big)
+
+    let b2 = nats.Batch.new()
+    b2.publish("foo.bar", "ok", "", .{ "X-H" => "1" }) ! { assert(false) return }
+    let no_hdrs = false
+    client.send_batch(b2) ! { no_hdrs = E is .protocol }
+    assert(no_hdrs)
+}

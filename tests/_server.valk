@@ -2,6 +2,7 @@ use nats
 use valk.net
 use valk.json
 use valk.sync
+use valk.crypto
 
 class FakeSub {
     sid: uint
@@ -24,6 +25,8 @@ class FakeClient {
     subs: Array[FakeSub] (.{})
     echo: bool (true)
     verbose: bool (false)
+    no_responders: bool (false)
+    headers: bool (false)
     closed: bool (false)
 
     fn clone() SELF {
@@ -79,6 +82,7 @@ class FakeClient {
         buf.reserve(16384)
         let spare = buf.view_spare(16384)
         let count = this.con.read(spare) ! throw .closed
+        if count == 0 : throw .closed
         buf.skip(count)
     }
 
@@ -88,8 +92,13 @@ class FakeClient {
             this.server.remove_client(this)
         }
 
-        // 1. Send initial INFO
-        this.send(this.server.info_line())
+        // 1. Send initial INFO (or custom raw greeting for protocol tests)
+        if this.server.custom_greeting.length > 0 {
+            this.send(this.server.custom_greeting)
+            if this.server.close_after_greeting : return
+        } else {
+            this.send(this.server.info_line())
+        }
 
         // 1b. Optional TLS upgrade right after INFO (NATS protocol order)
         let tls_ctx = this.server.tls_context
@@ -114,6 +123,8 @@ class FakeClient {
                 }
                 if doc["verbose"].is_bool : this.verbose = doc["verbose"].bool
                 if doc["echo"].is_bool : this.echo = doc["echo"].bool
+                if doc["headers"].is_bool : this.headers = doc["headers"].bool
+                if doc["no_responders"].is_bool : this.no_responders = doc["no_responders"].bool
 
                 let ok = this.server.check_auth(doc)
                 if !ok {
@@ -269,14 +280,25 @@ class FakeServer {
     headers: bool (true)
     nonce: String ("test-nonce-123")
     connect_urls: Array[String] (.{})
+    cluster: String ("")
+    domain: String ("")
+    client_ip: String ("127.0.0.1")
+    auth_required: bool (false)
+    ldm: bool (false)
     required_user: String ("")
     required_pass: String ("")
     required_token: String ("")
+    required_nkey: String ("")
+    required_jwt: String ("")
+    required_jwt_pubkey: String ("")
+    enable_no_responders: bool (false)
     send_ping_on_connect: bool (false)
     drop_pongs: bool (false)
     reject_subject: String ("")
     tls_required: bool (false)
     tls_context: ?atomic net.SslServerContext (null)
+    custom_greeting: String ("")
+    close_after_greeting: bool (false)
 
     // Observed stats
     pings_received: uint (0)
@@ -311,17 +333,39 @@ class FakeServer {
         urls.write_byte(']')
         let hdr_str = this.headers ? "true" : "false"
         let tls_str = this.tls_required ? "true" : "false"
+        let auth_str = this.auth_required ? "true" : "false"
+        let ldm_str = this.ldm ? "true" : "false"
         return "INFO {\"server_id\":\"" + this.server_id +
             "\",\"server_name\":\"fake-nats\",\"version\":\"" + this.version +
             "\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":" + this.port +
             ",\"max_payload\":" + this.max_payload +
             ",\"headers\":" + hdr_str +
             ",\"tls_required\":" + tls_str +
-            ",\"nonce\":\"" + this.nonce +
+            ",\"auth_required\":" + auth_str +
+            ",\"ldm\":" + ldm_str +
+            ",\"cluster\":\"" + this.cluster +
+            "\",\"domain\":\"" + this.domain +
+            "\",\"client_ip\":\"" + this.client_ip +
+            "\",\"nonce\":\"" + this.nonce +
             "\",\"connect_urls\":" + urls.into_string() + "}\r\n"
     }
 
     fn check_auth(doc: json.Value) bool {
+        if this.required_jwt.length > 0 {
+            if doc["jwt"].string != this.required_jwt : return false
+            if this.required_jwt_pubkey.length > 0 {
+                let sig_b64 = doc["sig"].string
+                let sig_raw = crypto.base64url_decode(sig_b64) ! return false
+                return nats.nkey_verify(this.required_jwt_pubkey, this.nonce, sig_raw)
+            }
+            return true
+        }
+        if this.required_nkey.length > 0 {
+            if doc["nkey"].string != this.required_nkey : return false
+            let sig_b64 = doc["sig"].string
+            let sig_raw = crypto.base64url_decode(sig_b64) ! return false
+            return nats.nkey_verify(this.required_nkey, this.nonce, sig_raw)
+        }
         if this.required_token.length > 0 {
             return doc["auth_token"].string == this.required_token
         }
@@ -329,6 +373,23 @@ class FakeServer {
             return doc["user"].string == this.required_user && doc["pass"].string == this.required_pass
         }
         return true
+    }
+
+    fn send_raw_to_all(raw: local &[u8]) {
+        let snapshot = this.clients.clone()
+        each snapshot as c {
+            c.send(raw)
+        }
+    }
+
+    fn send_ldm() {
+        this.ldm = true
+        this.send_raw_to_all(this.info_line())
+    }
+
+    fn disconnect_all() {
+        let snapshot = this.clients.clone()
+        each snapshot as c : c.close()
     }
 
     fn accept_loop() {
@@ -359,9 +420,9 @@ class FakeServer {
     }
 
     fn route_pub(sender: FakeClient, subject: String, reply: String, hdr_raw: String, payload: String) {
-        // Group matching queue subscriptions by queue name, deliver non-queue immediately
         let queue_clients = Map[Array[FakeClient]]{}
         let queue_subs = Map[Array[FakeSub]]{}
+        let delivered_count: uint = 0
 
         let clients_snapshot = this.clients.clone()
         each clients_snapshot as client {
@@ -372,6 +433,7 @@ class FakeServer {
                 if !nats.match_subject(sub.subject, subject) : continue
                 if sub.queue.length == 0 {
                     this.deliver_to(client, sub, subject, reply, hdr_raw, payload)
+                    delivered_count++
                 } else {
                     let clist = queue_clients.get(sub.queue) !? <{
                         let arr = Array[FakeClient]{}
@@ -399,6 +461,17 @@ class FakeServer {
             let target_client = clist.get(idx) ! continue
             let target_sub = slist.get(idx) ! continue
             this.deliver_to(target_client, target_sub, subject, reply, hdr_raw, payload)
+            delivered_count++
+        }
+
+        // Emit 503 No Responders back to sender's reply subscription when enabled
+        if delivered_count == 0 && reply.length > 0 && this.enable_no_responders && sender.no_responders && sender.headers {
+            let subs_snapshot = sender.subs.clone()
+            each subs_snapshot as sub {
+                if nats.match_subject(sub.subject, reply) {
+                    this.deliver_to(sender, sub, reply, "", "NATS/1.0 503 No Responders\r\n\r\n", "")
+                }
+            }
         }
     }
 

@@ -6,11 +6,15 @@ test "Subject validation" {
     assert(nats.is_valid_subject("_INBOX.abc123"))
     assert(nats.is_valid_subject("orders.us-east.v2"))
 
-    // Rejects empty, whitespace, empty tokens, and wildcards for publish subjects
+    // Rejects empty, whitespace, control bytes, empty tokens, and wildcards for publish subjects
     assert(!nats.is_valid_subject(""))
     assert(!nats.is_valid_subject("foo bar"))
     assert(!nats.is_valid_subject("foo\tbar"))
     assert(!nats.is_valid_subject("foo\r\nbar"))
+    assert(!nats.is_valid_subject("foo\x00bar"))
+    assert(!nats.is_valid_subject("foo\x01bar"))
+    assert(!nats.is_valid_subject("foo\x1fbar"))
+    assert(!nats.is_valid_subject("foo\x7fbar"))
     assert(!nats.is_valid_subject(".foo"))
     assert(!nats.is_valid_subject("foo."))
     assert(!nats.is_valid_subject("foo..bar"))
@@ -26,13 +30,15 @@ test "Subject validation" {
     assert(nats.is_valid_sub_subject(">"))
     assert(nats.is_valid_sub_subject("*"))
 
-    // Subscription subjects still reject bad tokens and misplaced/partial wildcards
+    // Subscription subjects still reject bad tokens, control bytes, and misplaced/partial wildcards
     assert(!nats.is_valid_sub_subject(""))
     assert(!nats.is_valid_sub_subject("foo..bar"))
     assert(!nats.is_valid_sub_subject("foo.>.bar"))
     assert(!nats.is_valid_sub_subject("foo.bar*"))
     assert(!nats.is_valid_sub_subject("foo.bar>"))
     assert(!nats.is_valid_sub_subject("foo bar"))
+    assert(!nats.is_valid_sub_subject("foo\x00.*"))
+    assert(!nats.is_valid_sub_subject("foo\x7f.*"))
 
     // Queue group validation
     assert(nats.is_valid_queue("workers"))
@@ -40,6 +46,9 @@ test "Subject validation" {
     assert(!nats.is_valid_queue(""))
     assert(!nats.is_valid_queue("bad queue"))
     assert(!nats.is_valid_queue("bad\tqueue"))
+    assert(!nats.is_valid_queue("bad\x00queue"))
+    assert(!nats.is_valid_queue("bad\x1bqueue"))
+    assert(!nats.is_valid_queue("bad\x7fqueue"))
 }
 
 test "Subject wildcard matching" {
@@ -47,6 +56,7 @@ test "Subject wildcard matching" {
     assert(nats.match_subject("foo.bar", "foo.bar"))
     assert(!nats.match_subject("foo.bar", "foo.baz"))
     assert(!nats.match_subject("foo.bar", "foo.bar.baz"))
+    assert(!nats.match_subject("foo.bar.baz", "foo.bar"))
 
     // Single-token wildcard *
     assert(nats.match_subject("foo.*", "foo.bar"))
@@ -54,6 +64,8 @@ test "Subject wildcard matching" {
     assert(!nats.match_subject("foo.*", "foo.bar.baz"))
     assert(nats.match_subject("*.bar.*", "a.bar.c"))
     assert(!nats.match_subject("*.bar.*", "a.baz.c"))
+    assert(nats.match_subject("*", "single"))
+    assert(!nats.match_subject("*", "two.tokens"))
 
     // Multi-token wildcard >
     assert(nats.match_subject("foo.>", "foo.bar"))
@@ -67,6 +79,7 @@ test "Subject wildcard matching" {
     assert(!nats.match_subject("foo.>.bar", "foo.a.bar"))
     assert(!nats.match_subject("foo..bar", "foo..bar"))
     assert(!nats.match_subject("foo.*", "foo.*"))
+    assert(!nats.match_subject("", ""))
 }
 
 test "Inbox generation" {
@@ -81,12 +94,18 @@ test "Inbox generation" {
     let custom = nats.new_inbox("_CUSTOM")
     assert(custom.starts_with("_CUSTOM."))
     assert(nats.is_valid_subject(custom))
+
+    // Invalid prefix safely falls back to _INBOX
+    let fallback = nats.new_inbox("bad prefix")
+    assert(fallback.starts_with("_INBOX."))
+    assert(nats.is_valid_subject(fallback))
 }
 
-test "Config from URL" {
+test "Config from URL single and comma-separated cluster" {
     let c1 = nats.config_from_url("nats://127.0.0.1:4222") ! { assert(false) return }
     assert(c1.host == "127.0.0.1")
     assert(c1.port == 4222)
+    assert(c1.servers.length == 0)
     assert(c1.user == "")
     assert(c1.pass == "")
     assert(c1.auth_token == "")
@@ -113,10 +132,55 @@ test "Config from URL" {
     assert(c4.host == "127.0.0.1")
     assert(c4.port == 5222)
 
+    // Comma-separated cluster URLs populate servers list
+    let c5 = nats.config_from_url("nats://s1.local:4222, nats://s2.local:4223, tls://s3.local:4443") ! { assert(false) return }
+    assert(c5.host == "s1.local")
+    assert(c5.port == 4222)
+    assert(c5.servers.length == 3)
+
     // Invalid scheme rejected
     let failed = false
     nats.config_from_url("http://127.0.0.1:4222") ! {
         failed = E is .connect
     }
     assert(failed)
+
+    // Invalid scheme in second cluster URL rejected
+    let bad_second = false
+    nats.config_from_url("nats://127.0.0.1:4222, http://127.0.0.1:4223") ! {
+        bad_second = E is .connect
+    }
+    assert(bad_second)
+
+    // Empty URL rejected
+    let empty_failed = false
+    nats.config_from_url("   ") ! {
+        empty_failed = E is .connect
+    }
+    assert(empty_failed)
+
+    // Invalid port in Config rejected cleanly instead of truncating u16
+    let bad_port_zero = false
+    nats.Client.connect_with(nats.Config { host: "127.0.0.1", port: 0 }) ! {
+        bad_port_zero = E is .connect
+    }
+    assert(bad_port_zero)
+
+    let bad_port_high = false
+    nats.Client.connect_with(nats.Config { host: "127.0.0.1", port: 70000 }) ! {
+        bad_port_high = E is .connect
+    }
+    assert(bad_port_high)
+
+    let empty_host = false
+    nats.Client.connect_with(nats.Config { host: "", port: 4222 }) ! {
+        empty_host = E is .connect
+    }
+    assert(empty_host)
+
+    let bad_inbox = false
+    nats.Client.connect_with(nats.Config { host: "127.0.0.1", port: 4222, inbox_prefix: "bad inbox" }) ! {
+        bad_inbox = E is .invalid_subject
+    }
+    assert(bad_inbox)
 }

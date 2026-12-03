@@ -1,0 +1,148 @@
+/// A reusable, pipelined publish batch that encodes multiple `PUB`/`HPUB` frames into a
+/// single buffer so `Client.send_batch` can transmit them in one lock and socket write.
++ class Batch {
+    buf: ByteBuffer
+    hdr_buf: ByteBuffer
+    frame_count: uint (0)
+    total_payload_bytes: uint (0)
+    max_frame_size: uint (0)
+    uses_headers: bool (false)
+
+    /// Creates an empty publish batch with initial buffer `capacity` in bytes.
+    + static fn new(capacity: uint (4096)) Batch {
+        return Batch {
+            buf: ByteBuffer.new(capacity)
+            hdr_buf: ByteBuffer.new(256)
+        }
+    }
+
+    /// Appends a `PUB` (or `HPUB` when `headers` is non-empty) frame with a `String` payload.
+    + fn publish(subject: String, payload: String, reply: String (""), headers: ?Map[String] (null)) !Error {
+        this.publish_bytes(subject, payload, reply, headers) !>
+    }
+
+    /// Zero-copy variant of `publish` accepting a raw byte slice `payload`.
+    + fn publish_bytes(subject: String, payload: local &[u8], reply: String (""), headers: ?Map[String] (null)) !Error {
+        validate_pub_subjects(subject, reply) !>
+        if isset(headers) && headers.length > 0 {
+            this.hdr_buf.clear()
+            encode_headers_into(headers, this.hdr_buf) !>
+            this.append_hpub_frame(subject, reply, this.hdr_buf, payload) !>
+        } else {
+            this.append_pub_frame(subject, reply, payload)
+        }
+    }
+
+    /// Appends an `HPUB` frame carrying multi-value `headers` (or `PUB` if `headers` is empty).
+    + fn publish_with_headers(subject: String, payload: local &[u8], headers: Headers, reply: String ("")) !Error {
+        validate_pub_subjects(subject, reply) !>
+        if !headers.is_empty() {
+            this.hdr_buf.clear()
+            encode_multi_headers_into(headers.entries, this.hdr_buf) !>
+            this.append_hpub_frame(subject, reply, this.hdr_buf, payload) !>
+        } else {
+            this.append_pub_frame(subject, reply, payload)
+        }
+    }
+
+    /// Appends `msg` (preserving subject, reply, payload, and single- or multi-value headers).
+    + fn publish_msg(msg: Message) !Error {
+        validate_pub_subjects(msg.subject, msg.reply) !>
+        if msg.all_headers.length > 0 {
+            this.hdr_buf.clear()
+            encode_multi_headers_into(msg.all_headers, this.hdr_buf) !>
+            this.append_hpub_frame(msg.subject, msg.reply, this.hdr_buf, msg.payload) !>
+        } else if msg.headers.length > 0 {
+            this.hdr_buf.clear()
+            encode_headers_into(msg.headers, this.hdr_buf) !>
+            this.append_hpub_frame(msg.subject, msg.reply, this.hdr_buf, msg.payload) !>
+        } else {
+            this.append_pub_frame(msg.subject, msg.reply, msg.payload)
+        }
+    }
+
+    /// Resets the batch to empty while keeping its allocated buffer capacity for reuse.
+    + fn clear() {
+        this.buf.clear()
+        this.hdr_buf.clear()
+        this.frame_count = 0
+        this.total_payload_bytes = 0
+        this.max_frame_size = 0
+        this.uses_headers = false
+    }
+
+    /// Number of queued messages in this batch.
+    + get length: uint {
+        return this.frame_count
+    }
+
+    /// Total encoded wire bytes currently in this batch.
+    + get bytes: uint {
+        return this.buf.length
+    }
+
+    /// Returns true when no messages are queued in this batch.
+    + fn is_empty() bool {
+        return this.frame_count == 0
+    }
+
+    fn append_pub_frame(subject: String, reply: String, payload: local &[u8]) {
+        write_pub_frame_into(this.buf, subject, reply, payload)
+        this.frame_count++
+        this.total_payload_bytes += payload.length
+        if payload.length > this.max_frame_size : this.max_frame_size = payload.length
+    }
+
+    fn append_hpub_frame(subject: String, reply: String, hdr_bytes: local &[u8], payload: local &[u8]) !Error {
+        if hdr_bytes.length > uint.$max - payload.length {
+            throw .protocol("Encoded NATS message size overflows")
+        }
+        let total = hdr_bytes.length + payload.length
+        write_hpub_frame_into(this.buf, subject, reply, hdr_bytes, payload)
+        this.uses_headers = true
+        this.frame_count++
+        this.total_payload_bytes += total
+        if total > this.max_frame_size : this.max_frame_size = total
+    }
+}
+
+fn validate_pub_subjects(subject: String, reply: String) !Error {
+    if !is_valid_subject(subject) {
+        throw .invalid_subject("Invalid publish subject '%{subject}'")
+    }
+    if reply.length > 0 && !is_valid_subject(reply) {
+        throw .invalid_subject("Invalid reply subject '%{reply}'")
+    }
+}
+
+fn write_pub_frame_into(out: ByteBuffer, subject: String, reply: String, payload: local &[u8]) {
+    out.write("PUB ")
+    out.write(subject)
+    out.write_byte(' ')
+    if reply.length > 0 {
+        out.write(reply)
+        out.write_byte(' ')
+    }
+    out.write_uint_ascii(payload.length)
+    out.write("\r\n")
+    if payload.length > 0 : out.write(payload)
+    out.write("\r\n")
+}
+
+fn write_hpub_frame_into(out: ByteBuffer, subject: String, reply: String, hdr_bytes: local &[u8], payload: local &[u8]) {
+    let total = hdr_bytes.length + payload.length
+    out.write("HPUB ")
+    out.write(subject)
+    out.write_byte(' ')
+    if reply.length > 0 {
+        out.write(reply)
+        out.write_byte(' ')
+    }
+    out.write_uint_ascii(hdr_bytes.length)
+    out.write_byte(' ')
+    out.write_uint_ascii(total)
+    out.write("\r\n")
+    out.write(hdr_bytes)
+    if payload.length > 0 : out.write(payload)
+    out.write("\r\n")
+}

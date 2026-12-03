@@ -1,8 +1,8 @@
 # valk-nats
 
-Pure-Valk [NATS](https://nats.io) messaging client for [Valk](https://valk-lang.dev), built on `valk.net`, `valk.sync`, `valk.json`, and `valk.crypto`. No external C or OS dependencies beyond Valk's standard library.
+Pure-Valk [NATS](https://nats.io) messaging client for [Valk](https://valk-lang.dev), built on `valk.net`, `valk.sync`, `valk.json`, and `valk.crypto`. Zero `@unsafe` code and no external C or OS dependencies beyond Valk's standard library.
 
-Requires Valk 0.9.1 or newer.
+Requires Valk 0.10.0 or newer.
 
 ## Install
 
@@ -12,19 +12,19 @@ vman install github.com/0xlorenz/valk-nats
 
 ## Features
 
-- NATS wire protocol v1 (`INFO`, `CONNECT`, `PUB`, `SUB`, `UNSUB`, `MSG`, `PING`, `PONG`, `+OK`, `-ERR`)
-- NATS/1.0 headers (`HPUB` / `HMSG`)
-- Exact, `*`, and `>` wildcard subscriptions with coroutine-friendly channel-backed `Subscription`
-- Queue group subscriptions
-- Fast request/reply (`request` + `Message.respond`) over a multiplexed wildcard `_INBOX`
-- Auto-unsubscribe via `unsubscribe(max_msgs)`
-- `PING`/`PONG` keepalive & `flush(timeout_ms)` round-trip synchronization
-- Graceful `drain()` and immediate `close()`
-- User/password and token authentication (via URL or `Config`)
-- TLS upgrades (`tls://`, server `tls_required`, custom CA bundle, and client certificates)
-- Subject validation and wildcard matching helpers (`is_valid_subject`, `is_valid_sub_subject`, `match_subject`, `new_inbox`)
+- NATS wire protocol v1 (`INFO`, `CONNECT`, `PUB`, `SUB`, `UNSUB`, `MSG`, `PING`, `PONG`, `+OK`, `-ERR`) with bounded wire-reader DoS protection (`max_control_line`, `max_incoming_payload`, checked frame-length arithmetic)
+- NATS/1.0 single- and multi-value headers (`HPUB` / `HMSG`, `Headers`, `Message.header_values`, `status`, `status_description`) and `no_responders: true` (503 No Responders)
+- Exact, `*`, and `>` wildcard subscriptions with zero-allocation subject matching and queue groups
+- Request/reply (`request`, `request_msg`, `Message.respond`) and scatter-gather (`request_many`) over a multiplexed wildcard inbox with configurable `inbox_prefix`
+- High-performance safe APIs: zero-copy `local &[u8]` (`publish_bytes`, `request_bytes`, `request_many_bytes`, `respond_bytes`), reusable pipelined `Batch` writer (`Client.send_batch`), internal write-buffer reuse, and `Subscription.next_batch`
+- Slow-consumer protection (`set_pending_limits`, `pending_bytes`, `dropped_msgs`) and `Client.stats()` traffic/lifecycle counters
+- Client-side periodic `PING`/`PONG` keepalive timer (`ping_interval_ms`, `max_pings_out`) and `flush(timeout_ms, cancel)` round-trip synchronization
+- Multi-server cluster failover (comma-separated URLs, `Config.servers`, `INFO.connect_urls`), automatic reconnection & re-subscription (`reconnect: true`), Lame Duck Mode (`ServerInfo.ldm`), and lifecycle callbacks (`on_disconnect`, `on_reconnect`, `on_error`, `on_lame_duck`, `on_closed`)
+- Authentication: user/password, token, NKey (`nkey_seed`), decentralized JWT & `.creds` files (`jwt`, `creds_file`), and custom `sign_nonce` callbacks
+- TLS upgrades (`tls://`, server `tls_required`, custom CA bundle, SNI host, and mutual TLS client certificates)
+- Standard `valk.sync.CancelToken` cancellation on blocking operations (`next`, `next_batch`, `request`, `request_many`, `flush`), graceful `drain()`, and immediate `close()`
 
-## Example
+## Simple API Example
 
 ```rust
 use nats
@@ -61,20 +61,66 @@ fn serve(sub: nats.Subscription) {
 }
 ```
 
-## Configuration & TLS
+## High-Performance API Example
 
-Connect with a URL (`nats://`, `tls://`, optional `user:pass@` or `token@`), or pass a `Config` for full control:
+Use `publish_bytes`, pipelined `Batch` + `send_batch`, and `Subscription.next_batch` to eliminate per-message buffer allocations and amortize socket writes and channel wakeups:
+
+```rust
+use nats
+
+fn send_and_receive_batched(client: nats.Client, sub: nats.Subscription) !nats.Error {
+    let batch = nats.Batch.new(4096)
+    let payload = ByteBuffer.new(64)
+
+    let i: uint = 0
+    while i < 100 {
+        payload.clear()
+        payload.write("event-")
+        payload.write_uint_ascii(i)
+        batch.publish_bytes("telemetry.ingest", payload) !>
+        i++
+    }
+
+    // One lock acquisition and one socket write for all 100 frames
+    client.send_batch(batch) !>
+    batch.clear() // Reuse backing buffer on the next batch
+
+    // Drain queued messages in chunks into a reusable Array
+    let msgs = Array[nats.Message]{}
+    let received: uint = 0
+    while received < 100 {
+        msgs.clear()
+        received += sub.next_batch(msgs, 32, 2000) !>
+    }
+}
+```
+
+## Configuration, Cluster Reconnect, TLS, and NKey/JWT Auth
+
+Connect with a URL (or comma-separated cluster URLs), or pass a `Config` for full control:
 
 ```rust
 let client = nats.Client.connect_with(nats.Config {
-    host: "nats.example.com"
-    port: 4222
+    servers: .{ "tls://nats-1.example.com:4222", "tls://nats-2.example.com:4222" }
     name: "order-service"
-    user: "app"
-    pass: "secret"
+    creds_file: "/etc/nats/service.creds" // JWT + NKey seed
     echo: false
+    reconnect: true
+    max_reconnects: 60
+    reconnect_wait_ms: 1000
+    ping_interval_ms: 30000
+    max_pings_out: 2
     tls: nats.TlsOptions {
         ca_file: "/etc/ssl/nats-ca.pem"
+    }
+    on_disconnect: fn(_c: nats.Client, reason: String) {
+        println("Disconnected: " + reason)
+    }
+    on_reconnect: fn(c: nats.Client) {
+        println("Reconnected to " + c.connected_url)
+    }
+    on_lame_duck: fn(_c: nats.Client) {
+        println("Server entered Lame Duck Mode")
     }
 }) ! panic(E.message)
 ```

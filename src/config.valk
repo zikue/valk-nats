@@ -1,5 +1,21 @@
 use valk.url
 
+/// Runtime traffic and lifecycle counters for a `Client`.
++ class Stats {
+    /// Total messages received from the server.
+    + in_msgs: uint (0)
+    /// Total messages published to the server.
+    + out_msgs: uint (0)
+    /// Total payload bytes received from the server.
+    + in_bytes: uint (0)
+    /// Total payload bytes published to the server.
+    + out_bytes: uint (0)
+    /// Total incoming messages dropped due to subscription slow-consumer limits.
+    + dropped: uint (0)
+    /// Number of successful automatic reconnections completed by this client.
+    + reconnects: uint (0)
+}
+
 /// TLS settings for a NATS connection.
 ///
 /// The defaults verify the server certificate against the system CA bundle. For a self-signed
@@ -24,10 +40,12 @@ use valk.url
 
 /// Settings for opening a NATS client connection.
 + class Config {
-    /// Host name or IP address of the NATS server.
+    /// Host name or IP address of the NATS server (used when `servers` is empty).
     + host: String ("127.0.0.1")
-    /// Port of the NATS server.
+    /// Port of the NATS server (1..=65535, used when `servers` is empty).
     + port: u32 (4222)
+    /// Optional list of NATS server URLs for cluster failover and reconnection.
+    + servers: Array[String] (.{})
     /// Optional client name sent in `CONNECT`.
     + name: String ("")
     /// Username for user/pass authentication.
@@ -36,6 +54,16 @@ use valk.url
     + pass: String ("")
     /// Token for token authentication.
     + auth_token: String ("")
+    /// NKey seed string (e.g. `"SUA..."`) for NKey or JWT authentication.
+    + nkey_seed: String ("")
+    /// Public NKey string (e.g. `"UA..."`), optional when using a custom `sign_nonce` callback.
+    + nkey: String ("")
+    /// NATS user JWT string (paired with `nkey_seed` or `sign_nonce`).
+    + jwt: String ("")
+    /// Path to a NATS `.creds` file containing both user JWT and NKey seed.
+    + creds_file: String ("")
+    /// Optional custom nonce signer receiving the server nonce and returning raw 64-byte Ed25519 signature bytes.
+    + sign_nonce: ?fn(String)(String !Error) (null)
     /// Ask the server to acknowledge every command with `+OK`.
     + verbose: bool (false)
     /// Ask the server to run strict protocol checks.
@@ -44,23 +72,80 @@ use valk.url
     + echo: bool (true)
     /// Advertise NATS 2.2+ header (`HPUB`/`HMSG`) support in `CONNECT`.
     + headers: bool (true)
+    /// Advertise `no_responders: true` in `CONNECT` (when `headers` is enabled) so NATS 2.2+ servers return 503 No Responders immediately.
+    + no_responders: bool (true)
+    /// Prefix used for request/reply inbox subjects (must be a valid NATS publish subject).
+    + inbox_prefix: String ("_INBOX")
     /// Connect, TLS handshake, and write timeout in milliseconds.
     + timeout_ms: uint (5000)
+    /// Maximum allowed byte length of a single incoming server control line (0 disables the limit).
+    + max_control_line: uint (65536)
+    /// Maximum allowed incoming `MSG`/`HMSG` payload+header size in bytes (0 disables the limit).
+    + max_incoming_payload: uint (67108864)
+    /// Interval in milliseconds for client-side periodic `PING` keepalive (0 disables periodic pings).
+    + ping_interval_ms: uint (120000)
+    /// Maximum unanswered keepalive `PING`s before treating the connection as stale.
+    + max_pings_out: uint (2)
+    /// Default maximum buffered messages per subscription before dropping as a slow consumer (0 = unlimited).
+    + sub_pending_msgs_limit: uint (65536)
+    /// Default maximum buffered payload bytes per subscription before dropping as a slow consumer (0 = unlimited).
+    + sub_pending_bytes_limit: uint (67108864)
+    /// Enable automatic reconnection and re-subscription when the connection drops unexpectedly.
+    + reconnect: bool (false)
+    /// Maximum reconnect attempts after a disconnect (`-1` retries indefinitely until closed).
+    + max_reconnects: int (60)
+    /// Delay in milliseconds between reconnect attempts.
+    + reconnect_wait_ms: uint (2000)
+    /// Randomize the order of multiple servers in the connection pool.
+    + randomize_servers: bool (true)
     /// TLS settings, or null for a plain connection (still upgraded if server sets `tls_required`).
     + tls: ?TlsOptions (null)
+    /// Called when an active connection drops (receives the client and disconnect reason).
+    + on_disconnect: ?fn(Client, String)() (null)
+    /// Called after an automatic reconnection succeeds and subscriptions have been restored.
+    + on_reconnect: ?fn(Client)() (null)
+    /// Called on asynchronous server `-ERR` messages or slow-consumer message drops.
+    + on_error: ?fn(Client, Error)() (null)
+    /// Called when the server signals Lame Duck Mode (`ldm: true`) in an `INFO` frame.
+    + on_lame_duck: ?fn(Client)() (null)
+    /// Called once when the client is permanently closed.
+    + on_closed: ?fn(Client)() (null)
 }
 
-/// Parses a `nats://` or `tls://` URL into a `Config`.
-///
-/// Supports credentials in the URL: `nats://user:pass@host:4222` sets `user` and `pass`,
-/// while `nats://token@host:4222` sets `auth_token`. `tls://` enables TLS with default options.
-+ fn config_from_url(text: String, timeout_ms: uint (5000)) Config !Error {
-    let raw = text.contains("://") ? text : "nats://" + text
+class ServerEndpoint {
+    url: String
+    host: String
+    port: u16
+    user: String ("")
+    pass: String ("")
+    auth_token: String ("")
+    use_tls: bool (false)
+}
+
+fn parse_server_endpoint(text: String, default_tls: bool (false)) ServerEndpoint !Error {
+    let trimmed = trim_ascii_ws(text)
+    if trimmed.length == 0 {
+        throw .connect("Empty NATS server URL")
+    }
+    let has_scheme = trimmed.contains("://")
+    let raw = has_scheme ? trimmed : (default_tls ? "tls://" + trimmed : "nats://" + trimmed)
     let parts = url.parse(raw)
-    let tls: ?TlsOptions = null
-    if parts.scheme == "tls" : tls = TlsOptions {}
-    else if parts.scheme != "nats" {
+    let use_tls = default_tls
+    if parts.scheme == "tls" {
+        use_tls = true
+    } else if parts.scheme == "nats" {
+        use_tls = false
+    } else {
         throw .connect("'%{parts.scheme}' is not a valid NATS URL scheme")
+    }
+
+    let host = parts.host.trim("[").trim("]")
+    if host.length == 0 {
+        throw .connect("Missing host in NATS URL '%{trimmed}'")
+    }
+    let port_u32 = (parts.port ?? 4222).to(u32)
+    if port_u32 == 0 || port_u32 > 65535 {
+        throw .connect("Invalid port %{port_u32} in NATS URL '%{trimmed}'")
     }
 
     let decoded_user = url.decode(parts.user)
@@ -75,18 +160,66 @@ use valk.url
         pass = decoded_pass
     }
 
-    return Config {
-        host: parts.host.length > 0 ? parts.host.trim("[").trim("]") : "127.0.0.1"
-        port: (parts.port ?? 4222).to(u32)
+    let scheme = use_tls ? "tls://" : "nats://"
+    let canonical = scheme + host + ":" + port_u32
+    return ServerEndpoint {
+        url: canonical
+        host: host
+        port: port_u32.to(u16)
         user: user
         pass: pass
         auth_token: auth_token
+        use_tls: use_tls
+    }
+}
+
+/// Parses a `nats://` or `tls://` URL (or comma-separated list of URLs) into a `Config`.
+///
+/// Supports credentials in the URL: `nats://user:pass@host:4222` sets `user` and `pass`,
+/// while `nats://token@host:4222` sets `auth_token`. `tls://` enables TLS with default options.
+/// Comma-separated URLs populate `Config.servers` for cluster failover.
++ fn config_from_url(text: String, timeout_ms: uint (5000)) Config !Error {
+    let raw_urls = Array[String]{}
+    let pos: uint = 0
+    let len = text.length
+    while pos <= len {
+        let start = pos
+        while pos < len && text[pos] != ',' : pos++
+        let item = trim_ascii_ws(text.range(start, pos - start))
+        if item.length > 0 : raw_urls.append(item)
+        if pos >= len : break
+        pos++
+    }
+    if raw_urls.length == 0 {
+        throw .connect("Empty NATS URL")
+    }
+
+    let first_raw = raw_urls.get(0) ! throw .connect("Empty NATS URL")
+    let first = parse_server_endpoint(first_raw) !>
+    let tls: ?TlsOptions = first.use_tls ? TlsOptions {} : null
+
+    let servers = Array[String]{}
+    if raw_urls.length > 1 {
+        each raw_urls as item {
+            // Validate every URL in the comma-separated list up front
+            let _ = parse_server_endpoint(item) !>
+            servers.append(item)
+        }
+    }
+
+    return Config {
+        host: first.host
+        port: first.port.to(u32)
+        servers: servers
+        user: first.user
+        pass: first.pass
+        auth_token: first.auth_token
         timeout_ms: timeout_ms
         tls: tls
     }
 }
 
-/// Connects to a NATS server described by `url` (default `nats://127.0.0.1:4222`).
+/// Connects to a NATS server (or comma-separated cluster URLs) described by `url` (default `nats://127.0.0.1:4222`).
 + fn connect(url: String ("nats://127.0.0.1:4222"), timeout_ms: uint (5000)) Client !Error {
     return Client.connect(url, timeout_ms) !>
 }

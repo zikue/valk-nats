@@ -1,0 +1,321 @@
+use valk.crypto
+use valk.fs
+
+// NATS NKey prefix bytes (shifted left by 3 bits for RFC 4648 base32 first character)
+value PREFIX_SEED (144)     // 18 << 3 -> 'S'
+value PREFIX_USER (160)     // 20 << 3 -> 'U'
+value PREFIX_ACCOUNT (0)    //  0 << 3 -> 'A'
+value PREFIX_SERVER (104)   // 13 << 3 -> 'N'
+value PREFIX_CLUSTER (16)   //  2 << 3 -> 'C'
+value PREFIX_OPERATOR (112) // 14 << 3 -> 'O'
+
+value BASE32_ALPHABET ("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+
+// Ed25519 SubjectPublicKeyInfo (SPKI) DER prefix (12 bytes) before the 32-byte raw key
+value ED25519_SPKI_LEN (44)
+
+/// Decodes a NATS `.creds` file content into `(jwt, nkey_seed)`.
+///
+/// Expects standard `BEGIN NATS USER JWT` and `BEGIN USER NKEY SEED` sections.
++ fn parse_creds(content: String) (String, String) !Error {
+    let jwt = extract_creds_block(content, "NATS USER JWT") !>
+    let seed = extract_creds_block(content, "NKEY SEED") !>
+    return (jwt, seed)
+}
+
+/// Reads a NATS `.creds` file from disk and returns `(jwt, nkey_seed)`.
++ fn read_creds_file(path: String) (String, String) !Error {
+    let content = fs.read(path) ! {
+        throw .auth("Cannot read NATS credentials file '%{path}'")
+    }
+    return parse_creds(content) !>
+}
+
+/// Generates a new random User NKey seed string (`SU...`) using OS cryptographic randomness.
++ fn nkey_generate_user_seed() String !Error {
+    let raw_seed = crypto.random_bytes(32)
+    return nkey_encode_seed(PREFIX_USER, raw_seed) !>
+}
+
+/// Derives the public NKey string (e.g. `U...`, `A...`, `O...`) corresponding to an NKey `seed`.
++ fn nkey_public_from_seed(seed: String) String !Error {
+    let entity_prefix, raw_seed = decode_nkey_seed(seed) !>
+    let priv = crypto.PrivateKey.from_ed25519_seed(raw_seed) ! {
+        throw .auth("Failed to initialize Ed25519 key from NKey seed")
+    }
+    let pub_key = priv.public_key() ! {
+        throw .auth("Failed to derive Ed25519 public key from NKey seed")
+    }
+    let pem = pub_key.to_pem() ! {
+        throw .auth("Failed to export Ed25519 public key")
+    }
+    let raw_pub = extract_ed25519_raw_pub_from_pem(pem) !>
+    return encode_nkey_public(entity_prefix, raw_pub) !>
+}
+
+/// Signs `data` with the Ed25519 private key decoded from an NKey `seed`, returning the raw 64-byte signature.
++ fn nkey_sign(seed: String, data: local &[u8]) String !Error {
+    let _, raw_seed = decode_nkey_seed(seed) !>
+    let priv = crypto.PrivateKey.from_ed25519_seed(raw_seed) ! {
+        throw .auth("Failed to initialize Ed25519 key from NKey seed")
+    }
+    return priv.sign(data, crypto.SignatureAlgorithm.ed25519) ! {
+        throw .auth("Failed to sign NATS nonce with NKey seed")
+    }
+}
+
+/// Verifies a raw 64-byte Ed25519 `signature` over `data` against an NKey `public_key` string (e.g. `U...`).
++ fn nkey_verify(public_key: String, data: local &[u8], signature: local &[u8]) bool {
+    let _, raw_pub = decode_nkey_public(public_key) ! return false
+    let pub_key = crypto.PublicKey.from_ed25519(raw_pub) ! return false
+    return pub_key.verify(data, signature, crypto.SignatureAlgorithm.ed25519)
+}
+
+fn nkey_encode_seed(entity_prefix: u8, raw_seed: local &[u8]) String !Error {
+    if raw_seed.length != 32 {
+        throw .auth("NKey seed must be 32 raw bytes")
+    }
+    if !is_valid_entity_prefix(entity_prefix) {
+        throw .auth("Unsupported NKey entity prefix")
+    }
+    let raw = ByteBuffer.new(36)
+    let b1: u8 = PREFIX_SEED | (entity_prefix >> 5)
+    let b2: u8 = (entity_prefix & 0x1F) << 3
+    raw.write_byte(b1)
+    raw.write_byte(b2)
+    raw.write(raw_seed)
+    let crc = crc16_xmodem(raw)
+    raw.write_byte((crc & 0xFF).to(u8))
+    raw.write_byte(((crc >> 8) & 0xFF).to(u8))
+    return base32_encode(raw)
+}
+
+fn encode_nkey_public(entity_prefix: u8, raw_pub: local &[u8]) String !Error {
+    if raw_pub.length != 32 {
+        throw .auth("NKey public key must be 32 raw bytes")
+    }
+    let raw = ByteBuffer.new(35)
+    raw.write_byte(entity_prefix)
+    raw.write(raw_pub)
+    let crc = crc16_xmodem(raw)
+    raw.write_byte((crc & 0xFF).to(u8))
+    raw.write_byte(((crc >> 8) & 0xFF).to(u8))
+    return base32_encode(raw)
+}
+
+fn decode_nkey_seed(seed: String) (u8, String) !Error {
+    let trimmed = trim_ascii_ws(seed)
+    let decoded = base32_decode(trimmed) ! {
+        throw .auth("Invalid NKey seed encoding")
+    }
+    // 2 prefix bytes + 32 seed bytes + 2 CRC16 bytes = 36 bytes
+    if decoded.length != 36 {
+        throw .auth("Invalid NKey seed length")
+    }
+    let expected_crc = crc16_xmodem(decoded.view(0, 34))
+    let actual_crc: u16 = decoded[34].to(u16) | (decoded[35].to(u16) << 8)
+    if expected_crc != actual_crc {
+        throw .auth("Invalid NKey seed checksum")
+    }
+    let b1 = decoded[0]
+    let b2 = decoded[1]
+    if (b1 & 0xF8) != PREFIX_SEED {
+        throw .auth("NKey is not a valid seed")
+    }
+    let entity_prefix: u8 = ((b1 & 0x07) << 5) | (b2 >> 3)
+    if !is_valid_entity_prefix(entity_prefix) || (b2 & 0x07) != 0 {
+        throw .auth("Invalid NKey seed entity prefix")
+    }
+    return (entity_prefix, decoded.range(2, 32))
+}
+
+fn decode_nkey_public(public_key: String) (u8, String) !Error {
+    let trimmed = trim_ascii_ws(public_key)
+    let decoded = base32_decode(trimmed) ! {
+        throw .auth("Invalid NKey public key encoding")
+    }
+    // 1 prefix byte + 32 key bytes + 2 CRC16 bytes = 35 bytes
+    if decoded.length != 35 {
+        throw .auth("Invalid NKey public key length")
+    }
+    let expected_crc = crc16_xmodem(decoded.view(0, 33))
+    let actual_crc: u16 = decoded[33].to(u16) | (decoded[34].to(u16) << 8)
+    if expected_crc != actual_crc {
+        throw .auth("Invalid NKey public key checksum")
+    }
+    let entity_prefix = decoded[0]
+    if !is_valid_entity_prefix(entity_prefix) {
+        throw .auth("Invalid NKey public key prefix")
+    }
+    return (entity_prefix, decoded.range(1, 32))
+}
+
+fn is_valid_entity_prefix(prefix: u8) bool {
+    return prefix == PREFIX_USER
+        || prefix == PREFIX_ACCOUNT
+        || prefix == PREFIX_SERVER
+        || prefix == PREFIX_CLUSTER
+        || prefix == PREFIX_OPERATOR
+}
+
+fn extract_ed25519_raw_pub_from_pem(pem: String) String !Error {
+    let b64 = ByteBuffer.new(64)
+    let in_body = false
+    let pos: uint = 0
+    let len = pem.length
+    while pos < len {
+        let line_start = pos
+        while pos < len && pem[pos] != '\n' : pos++
+        let line_end = pos
+        if pos < len && pem[pos] == '\n' : pos++
+        if line_end > line_start && pem[line_end - 1] == '\r' : line_end--
+        let line = pem.range(line_start, line_end - line_start)
+        if line.starts_with("-----BEGIN ") {
+            in_body = true
+            continue
+        }
+        if line.starts_with("-----END ") : break
+        if in_body && line.length > 0 : b64.write(line)
+    }
+    let der = crypto.base64_decode(b64) ! {
+        throw .auth("Failed to decode Ed25519 public key PEM")
+    }
+    if der.length != ED25519_SPKI_LEN {
+        throw .auth("Unexpected Ed25519 SPKI DER length")
+    }
+    // Verify standard Ed25519 SPKI header: 30 2a 30 05 06 03 2b 65 70 03 21 00
+    if der[0] != 0x30 || der[1] != 0x2A || der[6] != 0x2B || der[7] != 0x65 || der[8] != 0x70 || der[11] != 0x00 {
+        throw .auth("Unexpected Ed25519 SPKI DER header")
+    }
+    return der.range(12, 32)
+}
+
+fn extract_creds_block(content: String, label: String) String !Error {
+    let pos: uint = 0
+    let len = content.length
+    let inside = false
+    let value = ""
+    while pos < len {
+        let line_start = pos
+        while pos < len && content[pos] != '\n' : pos++
+        let line_end = pos
+        if pos < len && content[pos] == '\n' : pos++
+        if line_end > line_start && content[line_end - 1] == '\r' : line_end--
+        let line = trim_ascii_ws(content.range(line_start, line_end - line_start))
+        if !inside {
+            if line.starts_with("-----BEGIN ") && line.contains(label) && line.ends_with("-----") {
+                inside = true
+            }
+            continue
+        }
+        if line.starts_with("-----") && line.contains("END ") && line.contains(label) {
+            if value.length == 0 {
+                throw .auth("Empty '%{label}' section in NATS credentials")
+            }
+            return value
+        }
+        if line.length > 0 {
+            if value.length == 0 : value = line
+            else : value = value + line
+        }
+    }
+    throw .auth("Missing '%{label}' section in NATS credentials")
+}
+
+// CRC-16/XMODEM (CCITT, poly 0x1021, init 0x0000) used by NATS NKeys
+fn crc16_xmodem(data: local &[u8]) u16 {
+    let crc: u16 = 0
+    let i: uint = 0
+    while i < data.length {
+        crc = crc ^ (data[i].to(u16) << 8)
+        let bit: uint = 0
+        while bit < 8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021
+            } else {
+                crc = crc << 1
+            }
+            bit++
+        }
+        i++
+    }
+    return crc
+}
+
+// RFC 4648 base32 encoding without '=' padding
+fn base32_encode(data: local &[u8]) String {
+    if data.length == 0 : return ""
+    let out = ByteBuffer.new((data.length * 8 + 4) / 5)
+    let buffer: u32 = 0
+    let bits: u32 = 0
+    let i: uint = 0
+    while i < data.length {
+        buffer = (buffer << 8) | data[i].to(u32)
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            let idx = ((buffer >> bits) & 0x1F).to(uint)
+            out.write_byte(BASE32_ALPHABET[idx])
+        }
+        i++
+    }
+    if bits > 0 {
+        let idx = ((buffer << (5 - bits)) & 0x1F).to(uint)
+        out.write_byte(BASE32_ALPHABET[idx])
+    }
+    return out.into_string()
+}
+
+// RFC 4648 base32 decoding (unpadded or padded)
+fn base32_decode(text: local &[u8]) ByteBuffer !Error {
+    let len = text.length
+    while len > 0 && text[len - 1] == '=' : len--
+    if len == 0 : throw .auth("Empty base32 input")
+
+    let rem = len % 8
+    if rem == 1 || rem == 3 || rem == 6 : throw .auth("Invalid base32 length")
+
+    let out = ByteBuffer.new((len * 5) / 8 + 1)
+    let buffer: u32 = 0
+    let bits: u32 = 0
+    let i: uint = 0
+    while i < len {
+        let ch = text[i]
+        let val: u32 = 0
+        if ch >= 'A' && ch <= 'Z' {
+            val = (ch - 'A').to(u32)
+        } else if ch >= 'a' && ch <= 'z' {
+            val = (ch - 'a').to(u32)
+        } else if ch >= '2' && ch <= '7' {
+            val = (ch - '2' + 26).to(u32)
+        } else {
+            throw .auth("Invalid base32 character")
+        }
+        buffer = (buffer << 5) | val
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            out.write_byte(((buffer >> bits) & 0xFF).to(u8))
+        }
+        i++
+    }
+    // Unused trailing bits must be zero
+    if bits > 0 {
+        let mask: u32 = (1 << bits) - 1
+        if (buffer & mask) != 0 : throw .auth("Non-zero trailing base32 bits")
+    }
+    return out
+}
+
+fn trim_ascii_ws(s: String) String {
+    let start: uint = 0
+    let end = s.length
+    while start < end && is_ascii_ws(s[start]) : start++
+    while end > start && is_ascii_ws(s[end - 1]) : end--
+    if start == 0 && end == s.length : return s
+    return s.range(start, end - start)
+}
+
+fn is_ascii_ws(ch: u8) bool {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+}
